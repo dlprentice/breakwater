@@ -1,0 +1,570 @@
+#include "renderer.hpp"
+#include "shaders.h"
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
+#include <glm/gtc/type_ptr.hpp>
+#include <png.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <tuple>
+
+namespace bw {
+namespace {
+using namespace glm;
+void check(const char* op) {
+    GLenum first=glGetError();
+    if(first==GL_NO_ERROR) return;
+    while(glGetError()!=GL_NO_ERROR) {}
+    throw std::runtime_error(std::string(op)+": GL error "+std::to_string(first));
+}
+void attached() {
+    require(glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE,"incomplete framebuffer");
+}
+GLuint compile(GLenum type,const char* source) {
+    GLuint shader=glCreateShader(type);
+    require(shader!=0,"cannot create shader");
+    glShaderSource(shader,1,&source,nullptr);
+    glCompileShader(shader);
+    GLint ok=0;
+    glGetShaderiv(shader,GL_COMPILE_STATUS,&ok);
+    if(!ok) {
+        char log[1536]{};
+        glGetShaderInfoLog(shader,sizeof(log),nullptr,log);
+        glDeleteShader(shader);
+        throw std::runtime_error(std::string(type==GL_VERTEX_SHADER?"vertex: ":"fragment: ")+log);
+    }
+    return shader;
+}
+void unit(int index,GLuint id) {
+    glActiveTexture(GL_TEXTURE0+index);
+    glBindTexture(GL_TEXTURE_2D,id);
+}
+void clamp_to_edge() {
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+}
+int levels(int w,int h) {
+    return 1+int(std::floor(std::log2(std::max(w,h))));
+}
+mat4 matrix(const BwPose& p) {
+    const auto& q=p.rotation;
+    const mat4 r=mat4_cast(normalize(quat(q.w,q.x,q.y,q.z)));
+    return translate(mat4(1.f),xyz(p.position))*scale(r,vec3(p.scale))*translate(mat4(1.f),-xyz(p.pivot));
+}
+// Conservatively bound all eight projected corners. Adapted from the engine trial.
+bool culled(const mat4& transform,const Asset& a) {
+    const vec4 c=transform*vec4(a.center,1);
+    const vec4 r=abs(transform[0])*a.half.x+abs(transform[1])*a.half.y+abs(transform[2])*a.half.z;
+    const float w=c.w+r.w+.05f;
+    return std::abs(c.x)>w+r.x || std::abs(c.y)>w+r.y || c.z>w+r.z || c.z+r.z<-.000001f;
+}
+}
+
+Resources::~Resources() {
+    if(!frames.empty()) glDeleteFramebuffers(GLsizei(frames.size()),frames.data());
+    if(!arrays.empty()) glDeleteVertexArrays(GLsizei(arrays.size()),arrays.data());
+    if(!buffers.empty()) glDeleteBuffers(GLsizei(buffers.size()),buffers.data());
+    if(!textures.empty()) glDeleteTextures(GLsizei(textures.size()),textures.data());
+}
+GLuint Resources::texture() { glGenTextures(1,&textures.emplace_back()); return textures.back(); }
+GLuint Resources::buffer() { glGenBuffers(1,&buffers.emplace_back()); return buffers.back(); }
+GLuint Resources::vao() { glGenVertexArrays(1,&arrays.emplace_back()); return arrays.back(); }
+GLuint Resources::framebuffer() { glGenFramebuffers(1,&frames.emplace_back()); return frames.back(); }
+
+Program::~Program() { if(id) glDeleteProgram(id); }
+void Program::build(const char* vert,const char* frag) {
+    id=glCreateProgram();
+    require(id!=0,"cannot create program");
+    for(auto [stage,src]:{std::pair{GL_VERTEX_SHADER,vert},std::pair{GL_FRAGMENT_SHADER,frag}}) {
+        auto shader=compile(stage,src);
+        glAttachShader(id,shader);
+        glDeleteShader(shader);
+    }
+    glLinkProgram(id);
+    GLint ok=0;
+    glGetProgramiv(id,GL_LINK_STATUS,&ok);
+    if(!ok) {
+        char log[1536]{};
+        glGetProgramInfoLog(id,sizeof(log),nullptr,log);
+        throw std::runtime_error(std::string("program link: ")+log);
+    }
+}
+GLint Program::loc(const char* name) {
+    auto known=uniforms.find(name);
+    if(known!=uniforms.end()) return known->second;
+    return uniforms.emplace(name,glGetUniformLocation(id,name)).first->second;
+}
+void Program::mat(const char* name,const mat4& m) { glUniformMatrix4fv(loc(name),1,GL_FALSE,value_ptr(m)); }
+void Program::vec(const char* name,vec3 v) { glUniform3fv(loc(name),1,value_ptr(v)); }
+
+Asset::Asset(const Geometry& g) {
+    center=(g.low+g.high)*.5f;
+    half=(g.high-g.low)*.5f;
+    std::map<std::tuple<int,bool,int,int,int,int>,GLuint> textures;
+    for(const auto& p:g.parts) {
+        auto& s=parts.emplace_back();
+        s.surface=p.surface;
+        s.material=p.material;
+        s.normal_scale=p.normal_scale;
+        s.count=GLsizei(p.indices.size());
+        s.array=owned.vao();
+        glBindVertexArray(s.array);
+        glBindBuffer(GL_ARRAY_BUFFER,owned.buffer());
+        glBufferData(GL_ARRAY_BUFFER,GLsizeiptr(p.vertices.size()*sizeof(BwVertex)),p.vertices.data(),GL_STATIC_DRAW);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,owned.buffer());
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER,GLsizeiptr(p.indices.size()*sizeof(uint32_t)),p.indices.data(),GL_STATIC_DRAW);
+        const auto attribute=[](GLuint index,GLint count,size_t offset) {
+            glEnableVertexAttribArray(index);
+            glVertexAttribPointer(index,count,GL_FLOAT,GL_FALSE,sizeof(BwVertex),reinterpret_cast<const void*>(offset));
+        };
+        attribute(0,3,offsetof(BwVertex,position));
+        attribute(1,3,offsetof(BwVertex,normal));
+        attribute(2,2,offsetof(BwVertex,u));
+        attribute(3,4,offsetof(BwVertex,tangent));
+        attribute(4,4,offsetof(BwVertex,color));
+        for(int i=0;i<4;++i) if(p.maps[i]>=0) {
+            const auto& sample=p.samplers[i];
+            const bool srgb=i==0 || i==3;
+            auto key=std::tuple{p.maps[i],srgb,sample.s,sample.t,sample.min_filter,sample.mag_filter};
+            auto [it,added]=textures.emplace(key,0);
+            if(added) {
+                auto& img=g.images.at(size_t(p.maps[i]));
+                it->second=owned.texture();
+                unit(i+1,it->second);
+                glTexStorage2D(GL_TEXTURE_2D,levels(img.width,img.height),srgb?GL_SRGB8_ALPHA8:GL_RGBA8,img.width,img.height);
+                glTexSubImage2D(GL_TEXTURE_2D,0,0,0,img.width,img.height,GL_RGBA,GL_UNSIGNED_BYTE,img.rgba.data());
+                glGenerateMipmap(GL_TEXTURE_2D);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,sample.s);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,sample.t);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,sample.min_filter);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,sample.mag_filter);
+            }
+            s.textures[i]=it->second;
+            s.mask|=1u<<i;
+        }
+        check("upload");
+    }
+    glBindVertexArray(0);
+}
+
+GLuint Renderer::target(GLenum format,int w,int h,int mips) {
+    auto id=owned.texture();
+    unit(0,id);
+    glTexStorage2D(GL_TEXTURE_2D,mips,format,w,h);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,mips>1?GL_LINEAR_MIPMAP_LINEAR:GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,mips>1?GL_LINEAR:GL_NEAREST);
+    clamp_to_edge();
+    return id;
+}
+
+void Renderer::start(int w,int h,int scale,bool filter) {
+    width=w;
+    height=h;
+    sample_scale=scale;
+    GLint limit=0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE,&limit);
+    require((scale==1 || scale==2) && std::max(w,h)*scale<=limit,
+            "sample grid exceeds device dimensions");
+    glClipControl(GL_LOWER_LEFT,GL_ZERO_TO_ONE);
+    glFrontFace(GL_CCW);
+    glDisable(GL_DITHER);
+    scene.build(shader::scene_vert,shader::scene_frag);
+    lamp_scene.build(shader::scene_vert,shader::local_frag);
+    sun.build(shader::shadow_vert,shader::shadow_frag);
+    post.build(shader::screen_vert,shader::post_frag);
+    flat.build(shader::overlay_vert,shader::overlay_frag);
+    flat_array=owned.vao();
+    flat_vertices=owned.buffer();
+    flat_indices=owned.buffer();
+    glBindVertexArray(flat_array);
+    glBindBuffer(GL_ARRAY_BUFFER,flat_vertices);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,flat_indices);
+    glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,sizeof(BwOverlay),nullptr);
+    glVertexAttribPointer(1,4,GL_FLOAT,GL_FALSE,sizeof(BwOverlay),reinterpret_cast<void*>(offsetof(BwOverlay,color)));
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glBindVertexArray(0);
+    empty=owned.vao();
+    shadow=target(GL_DEPTH_COMPONENT32F,resolution,resolution);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_COMPARE_MODE,GL_COMPARE_REF_TO_TEXTURE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_COMPARE_FUNC,GL_LEQUAL);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    shadow_fbo=owned.framebuffer();
+    glBindFramebuffer(GL_FRAMEBUFFER,shadow_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_TEXTURE_2D,shadow,0);
+    glDrawBuffer(GL_NONE);
+    glReadBuffer(GL_NONE);
+    attached();
+    int sw=w*scale, sh=h*scale;
+    hdr=target(GL_RGBA16F,sw,sh,std::min(6,levels(sw,sh)));
+    normal=target(GL_RGBA16F,sw,sh);
+    ids=target(GL_RGBA32UI,sw,sh);
+    depth=target(GL_DEPTH_COMPONENT32F,sw,sh);
+    scene_fbo=owned.framebuffer();
+    glBindFramebuffer(GL_FRAMEBUFFER,scene_fbo);
+    constexpr GLenum attachments[]={GL_COLOR_ATTACHMENT0,GL_COLOR_ATTACHMENT1,GL_COLOR_ATTACHMENT2};
+    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,hdr,0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT1,GL_TEXTURE_2D,ids,0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT2,GL_TEXTURE_2D,normal,0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_TEXTURE_2D,depth,0);
+    glDrawBuffers(3,attachments);
+    attached();
+    screen=target(GL_SRGB8_ALPHA8,w,h);
+    final_fbo=owned.framebuffer();
+    glBindFramebuffer(GL_FRAMEBUFFER,final_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,screen,0);
+    attached();
+    if(filter) {
+        edge.build(shader::screen_vert,shader::edge_frag);
+        encoded=target(GL_RGBA8,w,h);
+        edge_fbo=owned.framebuffer();
+        glBindFramebuffer(GL_FRAMEBUFFER,edge_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,encoded,0);
+        attached();
+    }
+    check("create targets");
+}
+
+void Renderer::replace(uint64_t id,const Geometry& geometry) {
+    require(id!=0,"asset ID 0 is reserved");
+    auto candidate=std::make_unique<Asset>(geometry);
+    assets.insert_or_assign(id,std::move(candidate));
+    invalidate_shadows();
+    ready=false;
+}
+void Renderer::drop(uint64_t id) {
+    require(assets.erase(id)!=0,"asset is not resident");
+    invalidate_shadows();
+}
+void Renderer::reset() {
+    ready=false;
+    assets.clear();
+    lamps.clear();
+    invalidate_shadows();
+    vertices.clear();
+    indices.clear();
+}
+
+void Renderer::overlay(std::span<const BwOverlay> v,std::span<const uint32_t> ix) {
+    require(v.size()<=262144 && ix.size()<=1048576 && ix.size()%3==0 && v.empty()==ix.empty(),
+            "expected a bounded batch of indexed triangles or two empty arrays");
+    for(const auto& p:v) {
+        auto unit_float=[](float x){ return x>=0 && x<=1; };
+        require(std::abs(p.x)<=1e7f && std::abs(p.y)<=1e7f && unit_float(p.color.x) &&
+                unit_float(p.color.y) && unit_float(p.color.z) && unit_float(p.alpha),"invalid pixel vertex");
+    }
+    for(auto i:ix) require(i<v.size(),"overlay index out of range");
+    std::vector<BwOverlay> next;
+    std::vector<uint32_t> order;
+    if(!v.empty()) {
+        next.assign(v.begin(),v.end());
+        order.assign(ix.begin(),ix.end());
+    }
+    vertices.swap(next);
+    indices.swap(order);
+    ready=false;
+}
+
+void Renderer::lights(std::span<const BwLamp> next) {
+    size_t shadows=0;
+    for(const auto& l:next) {
+        auto intensity=[](float i) { return i>=0 && i<=1e6f; };
+        auto position=[](float x) { return std::abs(x)<=1e5f; };
+        require(position(l.position.x) && position(l.position.y) && position(l.position.z) &&
+                intensity(l.intensity.x) && intensity(l.intensity.y) && intensity(l.intensity.z) &&
+                l.radius>=.005f && l.radius<l.range && l.range>=.05f && l.range<=1000 &&
+                l.shadow<=1,"invalid lamp position, intensity, radius, range or shadow setting");
+        shadows+=l.shadow;
+    }
+    require(next.size()<=16 && shadows<=shadow_limit,"expected up to 16 lamps and four local shadows");
+    std::vector<BwLamp> copy;
+    if(!next.empty()) copy.assign(next.begin(),next.end());
+    lamps.swap(copy);
+    ready=false;
+}
+
+void Renderer::invalidate_shadows() {
+    for(auto& cube:cubes) {
+        cube.valid=false;
+        cube.casters.clear();
+    }
+}
+
+// Cache the exact in-range occluder set per shadow, independent of the camera,
+// light intensity and material colour. Uploads invalidate every cache entry.
+void Renderer::local_shadows(std::span<const BwInstance> items) {
+    int layer=0;
+    for(const auto& lamp:lamps) {
+        if(!lamp.shadow) continue;
+        const auto pos=xyz(lamp.position);
+        auto& cube=cubes[layer];
+        std::vector<BwInstance> casters;
+        casters.reserve(cube.casters.size());
+        for(const auto& item:items) {
+            const auto& asset=*assets.at(item.asset);
+            const vec3 center=matrix(item.pose)*vec4(asset.center,1.f);
+            float radius=length(asset.half)*item.pose.scale;
+            if(distance(center,pos)<=lamp.range+radius) casters.push_back(item);
+        }
+        auto equal=[](const BwInstance& a,const BwInstance& b) {
+            return a.asset==b.asset && a.id==b.id && !std::memcmp(&a.pose,&b.pose,sizeof(BwPose));
+        };
+        if(cube.valid && pos==xyz(cube.position) && lamp.range==cube.range &&
+           std::equal(cube.casters.begin(),cube.casters.end(),casters.begin(),casters.end(),equal)) {
+            ++layer;
+            continue;
+        }
+        cube.valid=false;
+        if(!cube_storage) {
+            auto storage=std::make_unique<Resources>();
+            const GLuint frame=storage->framebuffer();
+            const GLuint texture=storage->texture();
+            glActiveTexture(GL_TEXTURE5);
+            const GLenum target=GL_TEXTURE_CUBE_MAP_ARRAY;
+            glBindTexture(target,texture);
+            glTexStorage3D(target,1,GL_DEPTH_COMPONENT32F,cube_size,cube_size,6*shadow_limit);
+            glTexParameteri(target,GL_TEXTURE_COMPARE_MODE,GL_NONE);
+            glTexParameteri(target,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+            glTexParameteri(target,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+            for(auto axis:{GL_TEXTURE_WRAP_S,GL_TEXTURE_WRAP_T,GL_TEXTURE_WRAP_R})
+                glTexParameteri(target,axis,GL_CLAMP_TO_EDGE);
+            glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+            glBindFramebuffer(GL_FRAMEBUFFER,frame);
+            glDrawBuffer(GL_NONE);
+            glReadBuffer(GL_NONE);
+            check("allocate local shadow maps");
+            cube_storage=std::move(storage);
+            cube_fbo=frame;
+            cube_texture=texture;
+        }
+        glViewport(0,0,cube_size,cube_size);
+        glBindFramebuffer(GL_FRAMEBUFFER,cube_fbo);
+        const vec3 faces[]={{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+        const vec3 tops[]={{0,-1,0},{0,-1,0},{0,0,1},{0,0,-1},{0,-1,0},{0,-1,0}};
+        // Reversed depth keeps precision at the far end of a long throw.
+        const mat4 projection=perspectiveRH_ZO(half_pi<float>(),1.f,lamp.range,.005f);
+        for(int face=0;face<6;++face) {
+            glFramebufferTextureLayer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,cube_texture,0,6*layer+face);
+            attached();
+            glClear(GL_DEPTH_BUFFER_BIT);
+            submit(sun,casters,projection*lookAtRH(pos,pos+faces[face],tops[face]),true,true);
+        }
+        check("render local shadow maps");
+        cube.position=lamp.position;
+        cube.range=lamp.range;
+        cube.casters.swap(casters);
+        cube.valid=true;
+        ++layer;
+    }
+}
+
+void Renderer::light_uniforms() {
+    float positions[16][4]{}, powers[16][4]{};
+    GLint indices[16]{};
+    int layer=0;
+    for(size_t i=0;i<lamps.size();++i) {
+        const auto& l=lamps[i];
+        auto& p=positions[i];
+        auto& e=powers[i];
+        p[0]=l.position.x; p[1]=l.position.y; p[2]=l.position.z; p[3]=l.range;
+        e[0]=l.intensity.x; e[1]=l.intensity.y; e[2]=l.intensity.z; e[3]=l.radius;
+        indices[i]=l.shadow?layer++:-1;
+    }
+    GLsizei n=GLsizei(lamps.size());
+    lamp_scene.integer("lampCount",uint32_t(n));
+    glUniform4fv(lamp_scene.loc("lampPosition[0]"),n,positions[0]);
+    glUniform4fv(lamp_scene.loc("lampPower[0]"),n,powers[0]);
+    glUniform1iv(lamp_scene.loc("lampCube[0]"),n,indices);
+    glActiveTexture(GL_TEXTURE5);
+    glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY,layer && cube_storage?cube_texture:0);
+}
+
+void Renderer::lighting(Program& program,const BwView& v) {
+    program.vec("eye",xyz(v.camera.eye));
+    program.vec("towardSun",normalize(xyz(v.sun_direction)));
+    program.vec("irradiance",xyz(v.sunlight));
+    program.vec("skyLight",xyz(v.sky));
+    program.vec("point",xyz(v.point));
+    program.vec("intensity",xyz(v.intensity));
+    program.scalar("seconds",v.time_seconds);
+    program.integer("style",v.style);
+}
+
+void Renderer::submit(Program& program,std::span<const BwInstance> items,const mat4& clip,bool shadows,bool local) {
+    program.mat("clip",clip);
+    for(const auto& item:items) {
+        auto it=assets.find(item.asset);
+        require(it!=assets.end(),"unknown mesh ID");
+        const auto& asset=*it->second;
+        const mat4 model=matrix(item.pose);
+        if(culled(clip*model,asset)) continue;
+        program.mat("model",model);
+        if(!shadows) {
+            glUniform2ui(program.loc("objectID"),uint32_t(item.id),uint32_t(item.id>>32));
+            program.scalar("wear",item.wear);
+        }
+        for(const auto& s:asset.parts) {
+            const auto& m=s.surface;
+            if(local || m.double_sided) glDisable(GL_CULL_FACE);
+            else glEnable(GL_CULL_FACE);
+            if(!shadows) {
+                program.vec("base",xyz(m.color)*xyz(item.tint));
+                program.vec("emission",xyz(m.emission)*item.emission_scale);
+                program.scalar("metallic",m.metallic);
+                program.scalar("roughness",m.roughness);
+                program.scalar("normalScale",s.normal_scale);
+                program.integer("material",s.material);
+                program.integer("finish",m.finish);
+                program.integer("maps",s.mask);
+                for(int i=0;i<4;++i) if(s.textures[i]) unit(i+1,s.textures[i]);
+            }
+            glBindVertexArray(s.array);
+            glDrawElements(GL_TRIANGLES,s.count,GL_UNSIGNED_INT,nullptr);
+        }
+    }
+}
+
+GLuint Renderer::draw(const BwView& v,std::span<const BwInstance> items) {
+    ready=false;
+    for(const auto& item:items) require(assets.contains(item.asset),"unknown mesh ID");
+    const auto& c=v.camera;
+    require(c.near_z>0 && c.near_z<c.far_z && c.vertical_fov>0 && c.vertical_fov<3.14159f,
+            "invalid frustum");
+    const vec3 center=xyz(c.target);
+    // The trial's finite reversed-Z camera. Both clipping and culling use [0,1].
+    const mat4 view=lookAtRH(xyz(c.eye),center,xyz(c.up));
+    const mat4 projection=perspectiveRH_ZO(c.vertical_fov,float(width)/height,c.far_z,c.near_z);
+    const mat4 clip=projection*view;
+    vec3 light=normalize(xyz(v.sun_direction));
+    float r=v.shadow_extent;
+    vec3 up=std::abs(light.y)>.98f?vec3(1,0,0):vec3(0,1,0);
+    mat4 light_clip=orthoRH_ZO(-r,r,-r,r,.01f,r*6)*lookAtRH(center+light*(r*3.f),center,up);
+
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+    glViewport(0,0,resolution,resolution);
+    glBindFramebuffer(GL_FRAMEBUFFER,shadow_fbo);
+    glClearDepth(1.);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(1.05f,1.f);
+    sun.use();
+    submit(sun,items,light_clip,true);
+    if(!lamps.empty()) {
+        glDepthFunc(GL_GREATER);
+        glClearDepth(0.);
+        glPolygonOffset(0.f,-1.f);
+        local_shadows(items);
+    }
+    glDisable(GL_POLYGON_OFFSET_FILL);
+
+    glViewport(0,0,width*sample_scale,height*sample_scale);
+    glDepthFunc(GL_GREATER);
+    glBindFramebuffer(GL_FRAMEBUFFER,scene_fbo);
+    constexpr float zero[4]{};
+    constexpr GLuint zero_ui[4]{};
+    glClearBufferfv(GL_COLOR,0,zero);
+    glClearBufferuiv(GL_COLOR,1,zero_ui);
+    glClearBufferfv(GL_COLOR,2,zero);
+    glClearDepth(0.);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    auto& main_pass=lamps.empty()?scene:lamp_scene;
+    main_pass.use();
+    lighting(main_pass,v);
+    if(!lamps.empty()) light_uniforms();
+    main_pass.mat("lightClip",light_clip);
+    main_pass.scalar("shadowScale",2*r/resolution);
+    unit(0,shadow);
+    unit(1,0);
+    unit(2,0);
+    submit(main_pass,items,clip,false);
+
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glViewport(0,0,width,height);
+    const bool filter=edge_fbo && !(v.style&16u);
+    glBindFramebuffer(GL_FRAMEBUFFER,filter?edge_fbo:final_fbo);
+    unit(0,hdr);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    unit(1,depth);
+    unit(2,normal);
+    post.use();
+    lighting(post,v);
+    post.mat("worldFromClip",inverse(clip));
+    post.scalar("exposure",v.exposure);
+    post.scalar("fogDensity",v.fog);
+    post.integer("sampleScale",sample_scale);
+    glBindVertexArray(empty);
+    glDrawArrays(GL_TRIANGLES,0,3);
+    if(filter) {
+        glBindFramebuffer(GL_FRAMEBUFFER,final_fbo);
+        unit(0,encoded);
+        edge.use();
+        glDrawArrays(GL_TRIANGLES,0,3);
+    }
+    if(!indices.empty()) {
+        // The scene already contains display-encoded pixels. Blend the UI in linear light.
+        flat.use();
+        glUniform2f(flat.loc("extent"),float(width),float(height));
+        glBindVertexArray(flat_array);
+        glBindBuffer(GL_ARRAY_BUFFER,flat_vertices);
+        glBufferData(GL_ARRAY_BUFFER,vertices.size()*sizeof(BwOverlay),vertices.data(),GL_STREAM_DRAW);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER,indices.size()*sizeof(uint32_t),indices.data(),GL_STREAM_DRAW);
+        glEnable(GL_FRAMEBUFFER_SRGB);
+        glEnable(GL_BLEND);
+        glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+        glDrawElements(GL_TRIANGLES,GLsizei(indices.size()),GL_UNSIGNED_INT,nullptr);
+        glDisable(GL_BLEND);
+        glDisable(GL_FRAMEBUFFER_SRGB);
+    }
+    check("frame");
+    return final_fbo;
+}
+
+void Renderer::capture(const std::string& path) {
+    require(ready,"no completed frame");
+    std::vector<uint8_t> bytes(size_t(width)*height*4);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER,final_fbo);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,bytes.data());
+    check("capture");
+    png_image image{};
+    image.version=PNG_IMAGE_VERSION;
+    image.width=width;
+    image.height=height;
+    image.format=PNG_FORMAT_RGBA;
+    image.flags|=PNG_IMAGE_FLAG_FAST;
+    FILE* file=std::fopen(path.c_str(),"wbx");
+    require(file!=nullptr,"capture needs a new path in a writable directory");
+    int ok=png_image_write_to_stdio(&image,file,0,bytes.data(),-4*width,nullptr);
+    png_image_free(&image);
+    int closed=std::fclose(file);
+    require(ok && closed==0,"PNG output failed");
+}
+
+BwHit Renderer::pick(uint32_t x,uint32_t y) {
+    require(ready,"no completed frame");
+    require(x<uint32_t(width) && y<uint32_t(height),"pixel outside view");
+    const int row=sample_scale*(height-1-int(y));
+    const int col=sample_scale*int(x);
+    const int n=sample_scale;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER,scene_fbo);
+    glReadBuffer(GL_COLOR_ATTACHMENT1);
+    uint32_t names[4][4]{};
+    glReadPixels(col,row,n,n,GL_RGBA_INTEGER,GL_UNSIGNED_INT,names);
+    float depths[4]{};
+    glReadPixels(col,row,n,n,GL_DEPTH_COMPONENT,GL_FLOAT,depths);
+    glReadBuffer(GL_COLOR_ATTACHMENT2);
+    float normals[4][4]{};
+    glReadPixels(col,row,n,n,GL_RGBA,GL_FLOAT,normals);
+    check("pick");
+    // Reversed depth. Preserve the nearest covered subsample and its own metadata.
+    auto i=std::max_element(depths,depths+n*n)-depths;
+    const auto& id=names[i];
+    const auto& pixel=normals[i];
+    return {id[0]|(uint64_t(id[1])<<32),depths[i],id[2],{pixel[0],pixel[1],pixel[2]}};
+}
+}

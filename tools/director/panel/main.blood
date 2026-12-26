@@ -1,0 +1,65 @@
+namespace panel
+
+// Fixed-point half-degrees make the replay threshold exact. Positive rates open
+// about the local Y axis. The drawing client converts to radians on submission.
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct Lid {
+    half_degrees: i32 = 0
+    rate: u32 = 90
+    revision: u32 = 1
+    attached: bool = true
+}
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct Panel {
+    lid: Lid = Lid {}
+    rail_mm: i32 = 900
+}
+
+@derive(std.Json)
+struct PanelView {
+    angle: f64
+    rate: u32
+    revision: u32
+    attached: bool
+    rail_mm: i32
+}
+
+fn accept(s:Panel) -> bool {
+    s.rail_mm==900 && s.lid.half_degrees>=-210 && s.lid.half_degrees<=0 &&
+    (s.lid.rate==90 || s.lid.rate==180) && (s.lid.revision==1 || s.lid.revision==2)
+}
+
+fn inspect(s:Panel) -> PanelView {
+    PanelView { angle:s.lid.half_degrees.to_f64()*0.5, rate:s.lid.rate, revision:s.lid.revision,
+                attached:s.lid.attached, rail_mm:s.rail_mm }
+}
+
+fn update(mut s:Panel, at:director.Tick, mut events:director.Events) {
+    if !s.lid.attached { return }
+    if (at.pressed & 4)!=0 {
+        s.lid.attached=false
+        events.mark(at,"detach",102,0)
+        return
+    }
+    if (at.pressed & 2)!=0 && s.lid.revision==1 {
+        s.lid.revision=2
+        events.mark(at,"replace",102,0)
+    }
+    if (at.held & 1)!=0 {
+        if (at.pressed & 1)!=0 { events.mark(at,"motor",102,0) }
+        let was=s.lid.half_degrees
+        s.lid.half_degrees-=s.lid.rate.to_i32()/30
+        if s.lid.half_degrees< -210 { s.lid.half_degrees= -210 }
+        if was> -90 && s.lid.half_degrees<= -90 {
+            events.mark(at,"clearance",104,at.length-1)
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let spec=director.Spec { name:"panel",version:1,hz_num:60,actions:["swing","replace","detach"],
+                             edits:["lid.rate"] }
+    let game=Panel {}
+    director.serve(move spec,move game,accept,update,inspect)?
+}

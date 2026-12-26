@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Assemble a caller workspace outside the checkout. No compiler or generated assets in the SDK.
+set -euo pipefail
+unset CDPATH DISPLAY WAYLAND_DISPLAY
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+mode=${1:?usage: tools/try software|nvidia NEW_DIR [CODEC_DIR]}
+case "$mode" in
+    software) export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless; args=(--check) ;;
+    nvidia) unset LIBGL_ALWAYS_SOFTWARE; args=() ;;
+    *) echo "expected software or nvidia" >&2; exit 2 ;;
+esac
+out=$(realpath -m "${2:?expected a new output directory}")
+case "$out/" in "$PWD/"*) echo "use a new directory outside the checkout" >&2; exit 2 ;; esac
+test "$#" -le 3 || exit 2
+compiler=$(command -v blood) || { echo "put Blood 0.0.23 on PATH" >&2; exit 1; }
+test "$(sha256sum < "$compiler" | cut -d' ' -f1)" = 94a976eface5c6d2aa6e47ecc67791e0efbd041c6cc01b56c430428855e3d654 || {
+    echo "expected the Blood 0.0.23 Linux x86_64 release binary" >&2; exit 1
+}
+export BLOOD_CC="${BLOOD_CC:-$(command -v clang-18 || command -v clang)}"
+test -n "$BLOOD_CC" || { echo "set BLOOD_CC to a clang executable" >&2; exit 1; }
+mkdir "$out"
+export BLOOD_CACHE_DIR="$out/cache"
+mkdir "$BLOOD_CACHE_DIR"
+if (($# == 3)); then
+    codec=$(realpath "$3")
+else
+    codec="$out/codec"
+    tools/fetch-codec "$codec"
+fi
+tools/build-device "$out/device" "$codec"
+tools/check-device "$out/device" "$mode" "$out/native-check"
+
+sdk="$out/sdk"
+mkdir -p "$sdk/breakwater/lib" "$sdk/notices" "$out/run"
+cp -r first probe viewer "$sdk/"
+cp workspace.blood LICENSE VERSION "$sdk/"
+cp breakwater/*.blood "$sdk/breakwater/"
+cp "$out/device/libbreakwater.a" "$sdk/breakwater/lib/"
+cp notices/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} "$sdk/notices/"
+cp "$out/device"/{cgltf,glm}.txt "$sdk/notices/"
+(
+    cd "$sdk"
+    find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+    blood check
+    blood test
+    blood build first.main --release -o "$out/run/sails"
+    sha256sum --check --quiet SHA256SUMS
+)
+cd "$out/run"
+env -u BLOOD_CACHE_DIR -u BLOOD_CC -u BA_BLOOD_BIN PATH=/usr/bin:/bin ./sails "${args[@]}" | tee result.txt
+grep -Fxq 'PASS ABI 1  hit 102 -> 104  stereo pulse 400 of 1600  reset and close' result.txt
+case "$mode" in
+    software) grep -Fq 'llvmpipe' result.txt ;;
+    nvidia) grep -Fq 'Device NVIDIA Corporation' result.txt ;;
+esac
+echo '31557844d63c5c6fe8b5e0d2758dc722a10d3d9f6fa2db4465c26ab9426d3f1c  pulse.wav' | sha256sum --check
+test -s sails.png && test -s one.png || exit 1
+status=0
+cmp -s sails.png one.png || status=$?
+if ((status != 1)); then
+    echo "expected two readable, distinct images" >&2
+    exit 1
+fi
+sha256sum sails.png one.png pulse.wav
+printf 'Ready in %s\n' "$out"

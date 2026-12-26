@@ -1,0 +1,7 @@
+Package {
+    name: "panel"
+    version: "0.1.0"
+    entry: "panel.main"
+    caps: [.Stdio]
+    deps: [Dep { name:"director", source:.Path { path:"../director" }, caps:[.Stdio] }]
+}

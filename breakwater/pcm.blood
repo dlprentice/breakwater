@@ -1,0 +1,91 @@
+namespace breakwater
+
+priv fn le16(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() + data[at+1].to_u32()*256
+}
+
+priv fn le32(data: [u8], at: u64) -> u32 {
+    le16(data,at) + le16(data,at+2)*65536
+}
+
+priv fn sample(data: [u8], at: u64) -> f32 {
+    let x = le16(data,at).to_i32()
+    let s = if x >= 32768 { x-65536 } else { x }
+    s.to_f32()/32768.0
+}
+
+/// Read one conventional little-endian mono or stereo PCM16 wave file.
+/// Convert stereo to mono before positional mixing. Skip padded metadata.
+pub fn mono_wave(data: [u8]) -> Vec<f32> fails { Fault } {
+    read_wave(data,false)?
+}
+
+/// Read stereo PCM16 at 48 kHz without downmixing, normalization or spatial processing.
+pub fn stereo_wave(data: [u8]) -> Vec<f32> fails { Fault } {
+    read_wave(data,true)?
+}
+
+priv fn read_wave(data: [u8], stereo: bool) -> Vec<f32> fails { Fault } {
+    let operation = if stereo { "stereo_wave" } else { "mono_wave" }
+    if data.len() < 44 || le32(data,0) != 0x46464952 || le32(data,8) != 0x45564157 ||
+       le32(data,4).to_u64()+8 != data.len() {
+        fail problem(10,operation,0,"expected a complete RIFF WAVE file")
+    }
+    let pos = 12u64
+    let stride = 0u64
+    let offset = 0u64
+    let size = 0u64
+    while pos+8 <= data.len() {
+        let tag = le32(data,pos)
+        let amount = le32(data,pos+4).to_u64()
+        pos += 8
+        if pos+amount > data.len() { fail problem(10,operation,pos,"truncated chunk") }
+        if tag == 0x20746d66 {
+            if amount < 16 || stride != 0 || le16(data,pos) != 1 || le16(data,pos+14) != 16 ||
+               le32(data,pos+4) != SAMPLE_RATE {
+                fail problem(10,operation,pos,"expected a single 48000 Hz PCM16 format")
+            }
+            let channels = le16(data,pos+2)
+            if (channels != 1 && channels != 2) || le16(data,pos+12) != channels*2 ||
+               le32(data,pos+8) != SAMPLE_RATE*channels*2 {
+                fail problem(10,operation,pos,"invalid mono or stereo format")
+            }
+            stride = channels.to_u64()*2
+        }
+        if tag == 0x61746164 {
+            if offset != 0 { fail problem(10,operation,pos,"duplicate sound data") }
+            offset = pos
+            size = amount
+        }
+        pos += amount + amount%2
+    }
+    if pos != data.len() || stride == 0 || size == 0 || size%stride != 0 {
+        fail problem(10,operation,0,"missing or incomplete PCM frames")
+    }
+    if stereo && stride != 4 { fail problem(10,"stereo_wave",0,"expected two channels") }
+    let capacity = if stereo { size/2 } else { size/stride }
+    let pcm: Vec<f32> = Vec.with_capacity(capacity)
+    let i = offset
+    while i < offset+size {
+        let l = sample(data,i)
+        if stereo {
+            pcm.push(l)
+            pcm.push(sample(data,i+2))
+        } else { pcm.push(if stride == 4 { (l+sample(data,i+2))*0.5 } else { l }) }
+        i += stride
+    }
+    pcm
+}
+
+test "spatial clips read PCM16 wave, preserve signs and average the two channels" {
+    let pcm = mono_wave(wave([1.0,-1.0,0.5,0.0,-0.5,-0.5])?)?
+    assert pcm.len() == 3 && pcm[0] == 0.0
+    assert (pcm[1]-0.25).abs() < 0.00005 && (pcm[2]+0.5).abs() < 0.00005
+}
+
+test "wrong sample rates are refused" {
+    let bytes = wave([0.25,0.25])?
+    bytes[24] = 0
+    let parsed = mono_wave(bytes) catch { Fault { .. } => [] }
+    assert parsed.len() == 0
+}

@@ -1,0 +1,291 @@
+namespace breakwater
+
+pub const SAMPLE_RATE: u32 = 48000
+
+/// Convert positive ticks/second (numerator / denominator) without rounding each tick.
+pub struct Cadence {
+    priv rate: u64
+    priv step: u64
+    priv remainder: u64 = 0
+}
+
+pub fn cadence(numerator: u32, denominator: u32) -> Cadence fails { Fault } {
+    if denominator == 0 || numerator == 0 || numerator.to_u64() > 48000*denominator.to_u64() ||
+       denominator > numerator {
+        fail problem(10,"cadence",0,"tick rate must be in [1,48000] Hz")
+    }
+    Cadence { rate:numerator.to_u64(), step:48000*denominator.to_u64() }
+}
+
+pub fn Cadence.next(mut clock: Cadence) -> u32 {
+    let total = clock.remainder + clock.step
+    clock.remainder = total % clock.rate
+    (total / clock.rate).to_u32()
+}
+
+pub fn Cadence.reset(mut clock: Cadence) { clock.remainder = 0 }
+
+@derive(Copy)
+pub struct Listener {
+    pub position: V3
+    pub rotation: Rotation = Rotation {}
+}
+
+@derive(Copy)
+pub struct Emitter {
+    pub position: V3
+    pub gain: f32 = 1.0
+    pub cutoff: f32 = 24000.0
+    pub pitch: f32 = 1.0
+    pub reference_distance: f32 = 1.0
+}
+
+priv fn Emitter.valid(e: Emitter) -> bool {
+    e.position.finite() && e.gain >= 0.0 && e.gain <= 16.0 &&
+        e.cutoff > 0.0 && e.cutoff <= 24000.0 && e.pitch >= 0.0625 && e.pitch <= 8.0 &&
+        e.reference_distance > 0.0 && e.reference_distance.is_finite()
+}
+
+@derive(Copy)
+priv struct Event {
+    at: u64
+    id: u64
+    clip: u64
+    emitter: Emitter
+    looping: bool
+    stop: bool
+    gain_only: bool = false
+}
+
+@derive(Copy)
+priv struct Voice {
+    id: u64
+    clip: u64
+    emitter: Emitter
+    looping: bool
+    offset: f64 = 0.0
+    filtered: f32 = 0.0
+}
+
+priv struct Clip {
+    data: Vec<f32>
+    stereo: bool
+}
+
+pub struct Mixer {
+    priv time: u64 = 0
+    priv clips: Vec<Clip> = []
+    priv voices: Vec<Voice> = []
+    priv events: Vec<Event> = []
+    priv head: u64 = 0
+}
+
+pub fn mixer() -> Mixer { Mixer {} }
+pub fn Mixer.now(m: Mixer) -> u64 { m.time }
+pub fn Mixer.playing(m: Mixer) -> u64 { m.voices.len() }
+
+/// Register immutable, normalized, mono 48 kHz PCM. The number lasts for this epoch.
+pub fn Mixer.clip(mut m: Mixer, move mono: Vec<f32>) -> u64 fails { Fault } {
+    m.register_clip(move mono,false)?
+}
+
+/// Preserve both channels of a non-positional source on the same sample clock.
+pub fn Mixer.stereo_clip(mut m: Mixer, move stereo: Vec<f32>) -> u64 fails { Fault } {
+    m.register_clip(move stereo,true)?
+}
+
+priv fn Mixer.register_clip(mut m: Mixer, move pcm: Vec<f32>, stereo: bool) -> u64 fails { Fault } {
+    if pcm.len() == 0 || (stereo && pcm.len()%2 != 0) {
+        fail problem(10,"clip",0,"expected complete, non-empty PCM frames")
+    }
+    for value in pcm {
+        if !value.is_finite() || value.abs() > 1.0 { fail problem(10,"clip",0,"invalid PCM") }
+    }
+    let clip = Clip { data:move pcm, stereo }
+    m.clips.push(move clip)
+    m.clips.len()
+}
+
+priv fn Mixer.schedule(mut m: Mixer, event: Event) fails { Fault } {
+    if event.id == 0 || event.at < m.time || !event.emitter.valid() {
+        fail problem(10,"sound",event.id,"invalid emitter, ID or event in the past")
+    }
+    let index = m.events.len()
+    while index > m.head && m.events[index-1].at > event.at { index -= 1 }
+    m.events.insert(index,event) catch { std.NotFound { .. } => fail problem(8,"sound",event.id,"queue error") }
+}
+
+/// Starting an existing voice ID replaces that voice. Events at one timestamp keep call order.
+/// Future events target the ID, even if another voice has taken it over before they run.
+pub fn Mixer.start(mut m: Mixer, at: u64, id: u64, clip: u64, emitter: Emitter, looping: bool)
+        fails { Fault } {
+    if clip == 0 || clip > m.clips.len() { fail problem(6,"clip",clip,"missing PCM") }
+    if m.clips[clip-1].stereo { fail problem(10,"start",clip,"use start_stereo for stereo clips") }
+    m.schedule(Event { at, id, clip, emitter, looping, stop:false })?
+}
+
+pub fn Mixer.start_stereo(mut m: Mixer, at: u64, id: u64, clip: u64, gain: f32, looping: bool)
+        fails { Fault } {
+    if clip == 0 || clip > m.clips.len() { fail problem(6,"clip",clip,"missing PCM") }
+    if !m.clips[clip-1].stereo { fail problem(10,"start_stereo",clip,"expected a stereo clip") }
+    let emitter = Emitter { position:v3(0.0,0.0,0.0), gain }
+    m.schedule(Event { at, id, clip, emitter, looping, stop:false })?
+}
+
+/// Change both channels together without restarting, moving or filtering a voice.
+pub fn Mixer.gain(mut m: Mixer, at: u64, id: u64, level: f32) fails { Fault } {
+    let emitter = Emitter { position:v3(0.0,0.0,0.0), gain:level }
+    m.schedule(Event { at, id, clip:0, emitter, looping:false, stop:false, gain_only:true })?
+}
+
+/// Spatial controls for mono voices. A stereo voice uses only gain. Use gain and stop for stereo.
+pub fn Mixer.adjust(mut m: Mixer, at: u64, id: u64, emitter: Emitter) fails { Fault } {
+    m.schedule(Event { at, id, clip:0, emitter, looping:false, stop:false })?
+}
+
+pub fn Mixer.stop(mut m: Mixer, at: u64, id: u64) fails { Fault } {
+    let emitter = Emitter { position:v3(0.0,0.0,0.0) }
+    m.schedule(Event { at, id, clip:0, emitter, looping:false, stop:true })?
+}
+
+priv fn Mixer.apply_event(mut m: Mixer, event: Event) {
+    let v = Voice { id:event.id, clip:event.clip, emitter:event.emitter, looping:event.looping }
+    for i in 0..m.voices.len() {
+        if m.voices[i].id == event.id {
+            if event.stop {
+                let _ = m.voices.remove(i) ?? v
+            } else if event.clip != 0 {
+                m.voices[i] = v
+            } else if event.gain_only {
+                m.voices[i].emitter.gain = event.emitter.gain
+            } else {
+                m.voices[i].emitter = event.emitter
+            }
+            return
+        }
+    }
+    // Stops and adjustments after a one-shot has ended are intentionally harmless.
+    if event.clip != 0 { m.voices.push(v) }
+}
+
+priv fn mix_stereo(mut v: Voice, samples: [f32], mut out: [f32], lo: u64, hi: u64) -> bool {
+    let offset = v.offset.to_u64()*2
+    for i in lo..hi {
+        out[2*i] += samples[offset]*v.emitter.gain
+        out[2*i+1] += samples[offset+1]*v.emitter.gain
+        offset += 2
+        if offset == samples.len() {
+            if !v.looping { return false }
+            offset = 0
+        }
+    }
+    v.offset = (offset/2).to_f64()
+    true
+}
+
+priv fn mix_voice(mut v: Voice, samples: [f32], listener: Listener, mut out: [f32], lo: u64, hi: u64) -> bool {
+    let e = v.emitter
+    let delta = e.position.minus(listener.position)
+    let distance = delta.length()
+    let right = listener.rotation.apply(v3(1.0,0.0,0.0))
+    let pan = (delta.dot(right) / std.f32.max(distance,0.0001)).clamp(-1.0,1.0)
+    let gain = e.gain * e.reference_distance / std.f32.max(distance,e.reference_distance)
+    let left = gain * (0.5-0.5*pan).sqrt()
+    let right_gain = gain * (0.5+0.5*pan).sqrt()
+    let a: f32 = if e.cutoff >= 24000.0 { 1.0 } else { 1.0-(-6.2831853*e.cutoff/48000.0).exp() }
+    let n = samples.len()
+    for i in lo..hi {
+        let index = v.offset.to_u64()
+        let next = if index+1 < n { index+1 } else if v.looping { 0 } else { index }
+        let f = (v.offset-index.to_f64()).to_f32()
+        let sample = samples[index]+(samples[next]-samples[index])*f
+        v.filtered += a*(sample-v.filtered)
+        out[2*i] += left*v.filtered
+        out[2*i+1] += right_gain*v.filtered
+        v.offset += e.pitch.to_f64()
+        if v.offset >= n.to_f64() {
+            if !v.looping { return false }
+            while v.offset >= n.to_f64() { v.offset -= n.to_f64() }
+        }
+    }
+    true
+}
+
+/// Every sample in [now, now+frames) is produced exactly once. Render calls never mix.
+pub fn Mixer.mix(mut m: Mixer, frames: u32, listener: Listener) -> Vec<f32> fails { Fault } {
+    if !listener.position.finite() || !listener.rotation.valid() || frames > 48000 ||
+       m.time > std.u64.MAX-frames.to_u64() {
+        fail problem(10,"mix",0,"invalid listener or block size")
+    }
+    let result: Vec<f32> = Vec.filled(frames.to_u64()*2,0.0)
+    let begin = m.time
+    let end = begin + frames.to_u64()
+    while m.time < end {
+        while m.head < m.events.len() && m.events[m.head].at == m.time {
+            let ev = m.events[m.head]
+            m.head += 1
+            m.apply_event(ev)
+        }
+        let until = if m.head < m.events.len() && m.events[m.head].at < end { m.events[m.head].at } else { end }
+        let i = 0u64
+        while i < m.voices.len() {
+            let voice = m.voices[i]
+            let index = voice.clip-1
+            let keep = if m.clips[index].stereo {
+                mix_stereo(mut voice,m.clips[index].data,mut result,m.time-begin,until-begin)
+            } else {
+                mix_voice(mut voice,m.clips[index].data,listener,mut result,m.time-begin,until-begin)
+            }
+            if keep {
+                m.voices[i] = voice
+                i += 1
+            } else {
+                let _ = m.voices.remove(i) ?? voice
+            }
+        }
+        m.time = until
+    }
+    if m.head == m.events.len() {
+        m.events.clear()
+        m.head = 0
+    } else if m.head >= 256 && m.head >= m.events.len()/2 {
+        m.events = m.events.slice(m.head,m.events.len())
+        m.head = 0
+    }
+    result
+}
+
+pub fn Mixer.reset(mut m: Mixer) {
+    m.time = 0
+    m.clips.clear()
+    m.events.clear()
+    m.voices.clear()
+    m.head = 0
+}
+
+/// PCM16 little endian. Mix in floating point, clamp once at the output boundary.
+pub fn wave(samples: [f32]) -> Vec<u8> fails { Fault } {
+    if samples.len()%2 != 0 || samples.len() > 2147483628 {
+        fail problem(10,"wave",0,"invalid stereo frame count")
+    }
+    let bytes = samples.len().to_u32()*2
+    let wav: Vec<u8> = Vec.with_capacity(samples.len()*2+44)
+    wav.push_str("RIFF")
+    wav.push_u32_le(36+bytes)
+    wav.push_str("WAVEfmt ")
+    wav.push_u32_le(16)
+    wav.push_u16_le(1)
+    wav.push_u16_le(2)
+    wav.push_u32_le(SAMPLE_RATE)
+    wav.push_u32_le(SAMPLE_RATE*4)
+    wav.push_u16_le(4)
+    wav.push_u16_le(16)
+    wav.push_str("data")
+    wav.push_u32_le(bytes)
+    for x in samples {
+        if !x.is_finite() { fail problem(10,"wave",0,"non-finite sample") }
+        let signed = (x.clamp(-1.0,1.0)*32767.0).round().to_i32()
+        wav.push_u16_le(((signed+65536)%65536).to_u16())
+    }
+    wav
+}

@@ -1,0 +1,220 @@
+namespace director
+
+/// Deferred operations happen in a paused game. No device, timers or host API in simulation.
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct Spec {
+    pub protocol: u32 = 1
+    pub name: str
+    pub version: u32
+    pub hz_num: u32
+    pub hz_den: u32 = 1
+    pub actions: Vec<str>
+    pub edits: Vec<str> = []
+}
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+priv struct Request {
+    op: str
+    ticks: u32 = 0
+    action: str = ""
+    state: str = ""
+}
+
+@derive(Copy)
+pub struct Tick {
+    pub index: u64
+    pub sample: u64
+    pub length: u32
+    pub held: u64
+    pub pressed: u64
+    pub released: u64
+}
+
+@derive(std.Json)
+priv struct Event {
+    event: str
+    actor: u64
+    tick: u64
+    sample: u64
+}
+
+pub struct Events {
+    priv entries: Vec<Event> = []
+    priv invalid: bool = false
+}
+
+/// Stable object ID and absolute stereo frame. A malformed or overflowing event list
+/// rejects the response. The host can recover the preceding checkpoint and order log.
+pub fn Events.mark(mut list: Events, at: Tick, name: str, actor: u64, offset: u32) {
+    if name=="" || actor==0 || offset>=at.length || list.entries.len()>=4096 {
+        list.invalid=true
+        return
+    }
+    list.entries.push(Event { event:name.clone(), actor, tick:at.index, sample:at.sample+offset.to_u64() })
+}
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+priv struct Record<G: std.Json+std.Storable> {
+    spec: Spec
+    game: G
+    tick: u64 = 0
+    prior: u64 = 0
+    remaining: Vec<u32>
+}
+
+@derive(std.Json)
+priv struct Reply<V: std.Json+std.Storable> {
+    ok: bool = true
+    tick: u64
+    sample: u64
+    view: V
+    events: Vec<Event>
+    @std.Json(omit_empty) state: str = ""
+}
+
+@derive(std.Json)
+priv struct Failure {
+    ok: bool = false
+    code: str
+}
+
+priv fn error(code:str) -> str { std.json.encode(Failure { code:code.clone() }) }
+
+priv fn valid(spec: Spec) -> bool {
+    if spec.protocol!=1 || spec.name=="" || spec.version==0 || spec.actions.len()>64 ||
+       spec.hz_den==0 || spec.hz_num<spec.hz_den || spec.hz_num>1000000 ||
+       spec.hz_num.to_u64()>48000*spec.hz_den.to_u64() { return false }
+    for i in 0..spec.actions.len() {
+        if spec.actions[i]=="" { return false }
+        for j in 0..i {
+            if spec.actions[i]==spec.actions[j] { return false }
+        }
+    }
+    true
+}
+
+priv const LIMIT: u64 = 1000000000000
+priv const BATCH: u32 = 100000
+
+priv fn stamp(spec: Spec, tick: u64) -> u64 {
+    let rate = spec.hz_num.to_u64()
+    let unit = 48000*spec.hz_den.to_u64()
+    (tick/rate)*unit+((tick%rate)*unit)/rate
+}
+
+priv fn next<G: std.Json+std.Storable>(mut live: Record<G>) -> Tick {
+    let held=0u64
+    for i in 0..live.remaining.len() {
+        if live.remaining[i]>0 {
+            held = held | (1u64<<i)
+            live.remaining[i]-=1
+        }
+    }
+    let start=stamp(live.spec,live.tick)
+    let end=stamp(live.spec,live.tick+1)
+    let at=Tick { index:live.tick, sample:start, length:(end-start).to_u32(),
+        held, pressed:held & (held ^ live.prior), released:live.prior & (held ^ live.prior) }
+    live.prior=held
+    live.tick+=1
+    at
+}
+
+priv fn replace<G: std.Json+std.Storable>(mut live:Record<G>, state:str, accept:(G)->bool) -> bool {
+    let candidate = std.json.decode<Record<G>>(state) catch {
+        std.json.Bad { .. } => { return false }
+    }
+    let n=live.spec.actions.len()
+    if std.json.encode(candidate.spec)!=std.json.encode(live.spec) ||
+       candidate.remaining.len()!=n || candidate.tick>LIMIT ||
+       (n<64 && (candidate.prior>>n)!=0) || !accept(candidate.game) { return false }
+    for duration in candidate.remaining { if duration>BATCH { return false } }
+    live=move candidate
+    true
+}
+
+priv fn answer<G: std.Json+std.Storable,V:std.Json+std.Storable>(
+        mut live:Record<G>, req:Request, accept:(G)->bool,
+        advance:(mut G,Tick,mut Events)->(), inspect:(G)->V) -> str {
+    let events=Events {}
+    let snapshot=""
+    if req.op=="describe" {
+        return std.json.encode(live.spec)
+    } else if req.op=="step" {
+        if req.ticks==0 || req.ticks>BATCH || live.tick+req.ticks.to_u64()>LIMIT { return error("bad_count") }
+        for _ in 0u32..req.ticks {
+            let at=next(mut live)
+            advance(mut live.game,at,mut events)
+            if events.invalid { return error("bad_event") }
+            if !accept(live.game) { return error("bad_state") }
+        }
+    } else if req.op=="input" {
+        if req.ticks>BATCH { return error("bad_count") }
+        let found=false
+        for i in 0..live.spec.actions.len() {
+            if live.spec.actions[i]==req.action {
+                live.remaining[i]=req.ticks
+                found=true
+                break
+            }
+        }
+        if !found { return error("bad_action") }
+    } else if req.op=="restore" {
+        if !replace(mut live,req.state,accept) { return error("bad_checkpoint") }
+    } else if req.op=="snapshot" {
+        snapshot=std.json.encode(live)
+    } else if req.op!="view" { return error("bad_operation") }
+    let reply=Reply { tick:live.tick, sample:stamp(live.spec,live.tick),
+                      view:inspect(live.game), events:move events.entries, state:move snapshot }
+    std.json.encode(reply)
+}
+
+pub fn serve<G: std.Json+std.Storable,V:std.Json+std.Storable>(
+        move spec:Spec, move game:G, accept:(G)->bool,
+        advance:(mut G,Tick,mut Events)->(), inspect:(G)->V) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !valid(spec) || !accept(game) {
+        let result=error("bad_initial_state")
+        std.sys.Stdio.write_out("$result\n")?
+        return
+    }
+    let remaining:Vec<u32> = Vec.filled(spec.actions.len(),0)
+    let live=Record { spec:move spec, game:move game, remaining:move remaining }
+    let line=std.bytes.Bytes.new()
+    while true {
+        let chunk=std.bytes.Bytes.new()
+        let n=std.sys.Stdio.read_in(mut chunk)?
+        if n==0 { break }
+        for byte in chunk.view_of() {
+            if byte==10 {
+                let request=line.to_str() ?? ""
+                line.clear()
+                let req=std.json.decode<Request>(request) catch {
+                    std.json.Bad { .. } => {
+                        let result=error("bad_request")
+                        std.sys.Stdio.write_out("$result\n")?
+                        continue
+                    }
+                }
+                if req.op=="close" {
+                    std.sys.Stdio.write_out("{\"ok\":true,\"closing\":true}\n")?
+                    return
+                }
+                let result=answer(mut live,req,accept,advance,inspect)
+                std.sys.Stdio.write_out("$result\n")?
+                // A failed advance has mutated this private copy. The supervisor replays
+                // only previously accepted commands into a fresh copy.
+                if result==error("bad_event") || result==error("bad_state") { return }
+            } else {
+                if line.len()>=8388608 { return }
+                line.push_byte(byte)
+            }
+        }
+    }
+}
+
+test "rational sample positions have no per-tick rounding drift" {
+    let spec=Spec { name:"rational",version:1,hz_num:60000,hz_den:1001,actions:[] }
+    assert valid(spec)
+    assert stamp(spec,1)==800 && stamp(spec,2)==1601
+    assert stamp(spec,60000)==48048000
+    assert stamp(spec,LIMIT)==800800000000000
+}

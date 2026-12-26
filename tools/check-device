@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Run only with an allocated NVIDIA device, or explicit software mode on a CPU test machine.
+set -euo pipefail
+unset CDPATH DISPLAY WAYLAND_DISPLAY
+bin=$(realpath "${1:?expected the output of tools/build-device}")
+mode=${2:?expected nvidia or software}
+dest=${3:?expected a new output directory}
+mkdir "$dest"
+python3 tests/tint.py "$dest"
+mkdir "$dest/quality"
+python3 tests/tint.py "$dest/quality"
+mkdir "$dest/smooth"
+python3 tests/tint.py "$dest/smooth"
+cd "$dest"
+case "$mode" in
+    nvidia)
+        unset LIBGL_ALWAYS_SOFTWARE
+        "$bin/device"
+        "$bin/lamps"
+        (cd quality && "$bin/device" --quality)
+        (cd smooth && "$bin/device" --smooth)
+        ;;
+    software)
+        export LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy
+        "$bin/platform"
+        "$bin/lamps" --software
+        "$bin/device" --software
+        (cd quality && "$bin/device" --software --quality)
+        (cd smooth && "$bin/device" --software --smooth)
+        ;;
+    *) echo "expected nvidia or software" >&2; exit 2 ;;
+esac
+cmp tint.png smooth/tint.png
+cmp hud.png smooth/hud.png
+test -s lit.png && test -s smooth/lit.png
+status=0
+cmp -s lit.png smooth/lit.png || status=$?
+case "$status" in
+    0) echo "edge filter did not affect a lit diagonal" >&2; exit 1 ;;
+    1) ;;
+    *) echo "could not compare the two lit frames" >&2; exit "$status" ;;
+esac
+sha256sum tint.png hud.png clean.png

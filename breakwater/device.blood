@@ -1,0 +1,245 @@
+namespace breakwater
+
+pub const ABI: u32 = 1
+pub const WINDOW: u32 = 1
+pub const AUDIO: u32 = 2
+pub const REQUIRE_NVIDIA: u32 = 4
+pub const RELATIVE_MOUSE: u32 = 8
+pub const SOFTWARE_TEST: u32 = 16
+/// Four ordered samples per output pixel. Overlays and picks use output coordinates.
+pub const SUPERSAMPLE_2X: u32 = 32
+/// Optional single-frame edge filter for normal presentation, before overlays.
+pub const SMOOTH_EDGES: u32 = 64
+
+pub struct Fault {
+    pub code: i32
+    pub operation: str
+    pub id: u64
+    pub message: str
+}
+
+priv fn problem(code: i32, op: str, id: u64, message: str) -> Fault {
+    Fault { code, operation:op.clone(), id, message:message.clone() }
+}
+
+@repr(C) @derive(Copy)
+pub struct Vertex {
+    pub position: V3
+    pub normal: V3
+    pub u: f32 = 0.0
+    pub v: f32 = 0.0
+    pub tangent: V3 = V3 { x:0.0, y:0.0, z:0.0 }
+    pub sign: f32 = 1.0
+    pub color: V3 = V3 { x:1.0, y:1.0, z:1.0 }
+    pub alpha: f32 = 1.0
+}
+
+@repr(C) @derive(Copy)
+pub struct Surface {
+    pub color: V3 = V3 { x:1.0, y:1.0, z:1.0 }
+    pub roughness: f32 = 0.55
+    pub emission: V3 = V3 { x:0.0, y:0.0, z:0.0 }
+    pub metallic: f32 = 0.0
+    pub double_sided: u32 = 0
+    pub finish: u32 = 0
+}
+
+/// Persistent point light. Radius controls near-field attenuation in metres.
+/// Intensity is linear RGB at one metre before the smooth range cutoff.
+@repr(C) @derive(Copy)
+pub struct Lamp {
+    pub position: V3
+    pub intensity: V3
+    pub radius: f32 = 0.08
+    pub range: f32 = 6.0
+    pub shadow: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Instance {
+    pub id: u64
+    pub asset: u64
+    pub pose: Pose = Pose {}
+    pub tint: V3 = V3 { x:1.0, y:1.0, z:1.0 }
+    pub emission_scale: f32 = 1.0
+    pub wear: f32 = 0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct Buttons {
+    pub keys: [u64; 8] = [0,0,0,0,0,0,0,0]
+    pub mouse: u32 = 0
+    pub pad: u32 = 0
+}
+
+pub fn Buttons.key(keys: Buttons, scan: u32) -> bool {
+    if scan >= 512 { return false }
+    (keys.keys[scan/64] & (1u64 << (scan%64).to_u64())) != 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Input {
+    pub held: Buttons = Buttons {}
+    pub pressed: Buttons = Buttons {}
+    pub released: Buttons = Buttons {}
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub wheel: f32 = 0.0
+    pub axes: [f32; 6] = [0.0,0.0,0.0,0.0,0.0,0.0]
+    pub focused: u32 = 1
+    pub quit: u32 = 0
+    pub focus_lost: u32 = 0
+}
+
+/// Edges and relative motion belong to one update. Held state survives a quiet update.
+pub fn Input.consume(mut input: Input) -> Input {
+    let sampled = input
+    input.pressed = Buttons {}
+    input.released = Buttons {}
+    input.dx = 0.0
+    input.dy = 0.0
+    input.wheel = 0.0
+    input.focus_lost = 0
+    sampled
+}
+
+pub fn Input.lose_focus(mut input: Input) {
+    for i in 0..8 { input.released.keys[i] = input.released.keys[i] | input.held.keys[i] }
+    input.released.mouse = input.released.mouse | input.held.mouse
+    input.released.pad = input.released.pad | input.held.pad
+    input.held = Buttons {}
+    input.pressed = Buttons {}
+    input.focused = 0
+    input.focus_lost = 1
+    input.dx = 0.0
+    input.dy = 0.0
+    input.wheel = 0.0
+    input.axes = [0.0,0.0,0.0,0.0,0.0,0.0]
+}
+
+priv fn Buttons.include(mut target: Buttons, delta: Buttons) {
+    for i in 0..8 { target.keys[i] = target.keys[i] | delta.keys[i] }
+    target.mouse = target.mouse | delta.mouse
+    target.pad = target.pad | delta.pad
+}
+
+pub fn Input.accumulate(mut input: Input, latest: Input) {
+    input.quit = input.quit | latest.quit
+    if latest.focus_lost != 0 || (input.focused != 0 && latest.focused == 0) {
+        input.lose_focus()
+    }
+    input.released.include(latest.released)
+    if latest.focused == 0 { return }
+    input.focused = latest.focused
+    input.held = latest.held
+    input.pressed.include(latest.pressed)
+    input.x = latest.x
+    input.y = latest.y
+    input.dx += latest.dx
+    input.dy += latest.dy
+    input.wheel += latest.wheel
+    input.axes = latest.axes
+}
+
+@repr(C) @derive(Copy)
+pub struct Hit {
+    pub instance: u64 = 0
+    pub depth: f32 = 0.0
+    pub material: u32 = 0
+    pub normal: V3 = V3 { x:0.0, y:0.0, z:0.0 }
+}
+
+/// Top-left framebuffer pixels, linear straight-alpha color, drawn in index order.
+@repr(C) @derive(Copy)
+pub struct OverlayVertex {
+    pub x: f32
+    pub y: f32
+    pub color: V3
+    pub alpha: f32 = 1.0
+}
+
+@repr(C) @derive(Copy)
+pub struct Status {
+    pub now_ns: u64 = 0
+    pub swap_interval: i32 = 0
+    pub queued_frames: u32 = 0
+}
+
+pub extern service Device {
+    fn abi() -> u32 = "bw_abi";
+    fn message(mut out: [u8]) -> u64 = "bw_message";
+    fn open(abi: u32, width: u32, height: u32, flags: u32) -> u64 = "bw_open";
+    fn info(device: u64, mut out: [u8]) -> u64 = "bw_info";
+    fn close(device: u64) -> i32 = "bw_close";
+    fn clear(device: u64) -> i32 = "bw_clear";
+    fn glb(device: u64, id: u64, bytes: [u8], prefix: [u8]) -> i32 = "bw_glb";
+    fn mesh(device: u64, id: u64, vertices: [Vertex], indices: [u32], surface: Surface) -> i32 = "bw_mesh";
+    fn drop_asset(device: u64, id: u64) -> i32 = "bw_drop_asset";
+    fn overlay(device: u64, vertices: [OverlayVertex], indices: [u32]) -> i32 = "bw_overlay";
+    fn lights(device: u64, lamps: [Lamp]) -> i32 = "bw_lights";
+    fn status(device: u64, mut status: Status) -> i32 = "bw_status";
+    fn draw(device: u64, camera: View, items: [Instance]) -> i32 = "bw_draw";
+    fn capture(device: u64, path: [u8]) -> i32 = "bw_capture";
+    fn pick(device: u64, x: u32, y: u32, mut hit: Hit) -> i32 = "bw_pick";
+    fn poll(device: u64, mut state: Input) -> i32 = "bw_poll";
+    fn wait(device: u64, timeout_ms:u32, mut state: Input) -> i32 = "bw_wait";
+    fn queue(device: u64, samples: [f32]) -> i32 = "bw_queue";
+}
+
+priv fn diagnostic(code: i32, op: str, id: u64) -> Fault needs { Device } {
+    let bytes: Vec<u8> = Vec.filled(2048,0)
+    let count = Device.message(mut bytes)
+    problem(code,op,id,std.text.from_utf8_lossy(bytes[0..count]))
+}
+
+priv fn checked(code: i32, op: str, id: u64) needs { Device } fails { Fault } {
+    if code != 0 { fail diagnostic(code,op,id) }
+}
+
+test "input edges are consumed once, focus loss cancels held state" {
+    let input = Input { dx:4.0, dy:3.0 }
+    input.held.keys[1] = 8
+    input.pressed = input.held
+    input.held.mouse = 1
+    let a = input.consume()
+    let b = input.consume()
+    assert a.pressed.key(67) && a.dx == 4.0
+    assert b.held.key(67) && !b.pressed.key(67) && b.dx == 0.0
+    input.lose_focus()
+    assert !input.held.key(67) && input.released.key(67)
+    assert input.released.mouse == 1 && input.held.mouse == 0
+    assert !input.held.key(512)
+}
+
+test "a quiet poll outside the window emits no second focus edge" {
+    let input = Input { held:Buttons { mouse:2 } }
+    input.accumulate(Input { focused:0, focus_lost:1 })
+    let first = input.consume()
+    assert first.focus_lost == 1 && first.released.mouse == 2 && first.focused == 0
+    input.accumulate(Input { focused:0 })
+    let quiet = input.consume()
+    assert quiet.focus_lost == 0 && quiet.released.mouse == 0 && quiet.focused == 0
+}
+
+test "a press and release between ticks survive independent polls" {
+    let input = Input {}
+    let click = Buttons { mouse:1 }
+    input.accumulate(Input { pressed:click, held:click, dx:1.0 })
+    input.accumulate(Input { released:click, dy:2.0, dx:3.0 })
+    let tick = input.consume()
+    assert tick.held.mouse == 0 && tick.pressed.mouse == 1 && tick.released.mouse == 1
+    assert tick.dx == 4.0 && tick.dy == 2.0
+    assert input.consume().released.mouse == 0
+}
+
+test "focus loss followed by regain in one poll cancels old presses" {
+    let click = Buttons { mouse:1 }
+    let input = Input { pressed:click, held:click, dx:12.0 }
+    input.accumulate(Input { focus_lost:1, focused:1, dx:2.0 })
+    let tick = input.consume()
+    assert tick.focus_lost == 1 && tick.focused == 1 && tick.pressed.mouse == 0
+    assert tick.released.mouse == 1 && tick.dx == 2.0
+    assert input.consume().focus_lost == 0
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "breakwater"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["bw_*"]
+        linux: Link { lib_dirs: ["lib"], libs: ["breakwater", "epoxy", "SDL2", "png16", "json-c", "stdc++", "m"] }
+    }
+}

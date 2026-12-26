@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Linux x86-64 release, installed under a new caller-supplied directory.
+set -euo pipefail
+unset CDPATH
+dest=${1:?usage: tools/fetch-blood NEW_DIR}
+mkdir "$dest"
+cd "$dest"
+curl --proto '=https' --proto-redir '=https' --retry 2 -fsSL \
+    https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz -o blood.tar.gz
+echo '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  blood.tar.gz' | sha256sum --check
+tar --no-same-owner -xzf blood.tar.gz
+echo '94a976eface5c6d2aa6e47ecc67791e0efbd041c6cc01b56c430428855e3d654  blood' | sha256sum --check
+./blood --version

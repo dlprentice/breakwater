@@ -1,0 +1,67 @@
+# Breakwater
+
+Breakwater is a small 3D game engine for native [Blood](https://github.com/anomalyco/blood) programs. A caller owns the world, the clock and the meaning of input. Breakwater renders that world, reports what a pixel hit, mixes stereo sound and talks to the display and controllers.
+
+**0.1.0-preview.3 · ABI 1 · Linux x86-64**. This is an early development build. The renderer uses desktop OpenGL 4.5. The examples run without a window, editor, game assets, online account or model service. The first scene is made entirely of triangles.
+
+[Build your own caller](CLIENT.md) · [First scene](first/main.blood) · [Record and replay](tools/director/README.md) · [Public API](breakwater/engine.blood)
+
+## From source to two pictures
+
+Use Bash from the source root. The reference build uses Ubuntu 24.04, GCC 13, Clang 18 and Blood 0.0.23. Install these distribution packages or their equivalents first.
+
+```sh
+sudo apt-get install build-essential clang-18 pkg-config python3 curl ca-certificates \
+    libepoxy-dev libsdl2-dev libglm-dev libpng-dev libjson-c-dev \
+    libegl1 libegl-mesa0 libgl1 libgl1-mesa-dri
+```
+
+Use a fresh work directory outside the checkout. The first command below creates one. Keep the same shell for the remaining steps. If your distribution stores the installed GLM licence elsewhere, set `GLM_COPYRIGHT` to its path.
+
+```sh
+work=$(mktemp -d)
+tools/fetch-blood "$work/compiler"
+export PATH="$work/compiler:$PATH" BLOOD_CC=clang-18
+tools/try software "$work/out"
+```
+
+The two downloads are the pinned [Blood release](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and [cgltf](https://github.com/jkuhlmann/cgltf/tree/360db1a95480fe102ae9c69b27c5d101167ff5ba). The scripts check their SHA-256 values. With the release already on `PATH`, omit the compiler download and use `tools/try software "$work/out" /absolute/path/to/codec` to build offline. The codec directory must contain the matching `cgltf.h` and `LICENSE` from `tools/fetch-codec`.
+
+The build checks the native device, generates the SDK in `$work/out/sdk`, runs Blood tests and executes the standalone [first client](first/main.blood). A successful run prints the device and `PASS ABI 1`. Open `$work/out/run/sails.png` and `one.png`. The centre pick changes from instance 102 to 104 when the front sail disappears. Both draws leave the audio clock alone. An impulse lands at sample frame 400 in a 1,600-frame stereo block. The client checks the remaining samples, resets the engine and closes. Treat `pulse.wav` and the viewer’s synthetic `mix.wav` as test data. Check them numerically and keep them off speakers.
+
+- **CPU** uses Mesa llvmpipe, surfaceless EGL and dummy sound for the SDL tests. Run on a machine with no pre-existing SDL game controllers. The input test expects its virtual controller to be the first device. Use this path to check behaviour.
+- **NVIDIA** uses `tools/try nvidia "$work/gpu"` with working NVIDIA EGL and desktop GL. Each mode checks its renderer explicitly. Use actual hardware to evaluate image quality and performance.
+- **No other renderer is qualified here.** Use the [caller guide](CLIENT.md) for the exact software flag, link dependencies and error checks.
+
+## Explore the engine
+
+| Start here | What to try |
+| --- | --- |
+| [Blood runtime](breakwater/engine.blood) | Replace a mesh while keeping its ID. Remove one instance, draw again and ask what lies behind it. |
+| [Spatial audio](breakwater/audio.blood) | Schedule a mono emitter or a stereo bed against the sample cursor. Draw any number of views between mixes. |
+| [Director](tools/director/README.md) | Hold an input across ticks, assert a marker, rebuild the client and replay from a checkpoint. The basic exercise runs without graphics. |
+| [Hinged panel](viewer/main.blood) | Generate two rigid GLBs with Baku. Swing a lid on its local pivot. Swap its geometry, detach and reset. |
+| [Native tests](tests/device.cpp) | Check colour multiplication, mirrored geometry, rejected revisions, picking, light and overlay behaviour. |
+
+Blood implements the client API, scene ownership, input accumulation, sample clock and mixing. [Native code](native/bw.h) handles graphics, platform calls and asset decoding. [Shaders](shaders) are embedded at build time. This preview supports perspective views, rigid opaque meshes, embedded PNG materials, sun and local shadows, edge filtering and indexed colour overlays. Skinned animation, transparent surfaces, orthographic cameras and other operating systems are outside this preview.
+
+## Optional Baku panel
+
+Use a separate installation of [Baku dev-117](https://github.com/anomalyco/baku/tree/712cdaf399f969a4a1236fa31b5181d15f86d53c) including its matching Blood bindings. Put `ba` on `PATH` and keep the compiler selected above. Baku runs only at authoring time. From the source root after the software build, generate the two assets and run the viewer.
+
+```sh
+export BA_BLOOD_BIN="$(command -v blood)" BAKU_NO_UPDATE=1
+export BAKU_RUNTIME_DIR="$(mktemp -d)" BLOOD_CACHE_DIR="$work/panel-cache"
+python3 tools/author-panel.py "$work/panel"
+(cd "$work/out/sdk" && blood build viewer.main --release -o "$work/panel/viewer")
+(cd "$work/panel" && LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless ./viewer --check --second --lamps --smooth)
+cmp "$work/panel/panel-0.png" "$work/panel/panel-120.png"
+```
+
+The checked route uses two views of one simulation. It rejects an invalid replacement at tick 74, accepts revision 2 at 75, detaches the lid at 90 and restores the original scene at 120.
+
+Copy `viewer`, `panel.glb` and `revision.glb` to a fresh directory for each further offscreen run. The player refuses to overwrite a PNG. For NVIDIA offscreen, omit `--check` and unset `LIBGL_ALWAYS_SOFTWARE`. For an interactive NVIDIA desktop, run `./viewer --live` in the asset directory. Space or click opens the lid, D detaches, V replaces, R resets and Escape exits.
+
+## Licence and dependencies
+
+The original engine, shaders, tests and procedural examples use the [MIT licence](LICENSE). Upstream notices remain separate. The [Blood licence](notices/LICENSE), [third-party notices](notices/THIRD-PARTY-NOTICES.md) and [Unicode notice](notices/UNICODE-LICENSE.txt) cover the selected toolchain. The static device uses [cgltf](notices/cgltf.txt) and [GLM](notices/glm.txt). The build copies the decoder and installed GLM notices into the SDK. Preserve the applicable notices with derived packages. Baku and system libraries are installed separately.

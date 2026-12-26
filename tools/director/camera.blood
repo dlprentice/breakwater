@@ -1,0 +1,135 @@
+namespace viewer
+
+// Companion for the synthetic panel only. A game can map its own observation to
+// a completely different scene. Reuse the kit's asset, pose and lighting code.
+@derive(std.Json) @std.Json(deny_unknown_fields)
+priv struct PoseSample {
+    angle: f64 = 0.0
+    rate: u32 = 90
+    revision: u32 = 1
+    attached: bool = true
+    rail_mm: i32 = 900
+}
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+priv struct Request {
+    op: str
+    file: str = ""
+    serial: u64 = 0
+    camera: u32 = 0
+    x: u32 = 0
+    y: u32 = 0
+    tick: u64 = 0
+    sample: u64 = 0
+    view: PoseSample = PoseSample {}
+}
+
+@derive(std.Json)
+priv struct Receipt {
+    ok: bool = true
+    serial: u64
+    tick: u64
+    sample: u64
+    camera: u32
+    x: u32
+    y: u32
+    hit: u64
+    material: u32
+    depth: f32
+    revision: u32
+}
+
+@derive(std.Json)
+priv struct Profile {
+    ok: bool = true
+    protocol: u32 = 1
+    name: str = "panel"
+    version: u32 = 1
+    device: str
+    inputs: Vec<str>
+    width: u32 = 1920
+    height: u32 = 1080
+}
+
+@derive(std.Json)
+priv struct Failed {
+    ok: bool = false
+    code: str = "picture_failed"
+    detail: str
+}
+
+priv fn picture(mut e:breakwater.Engine, req:Request, base:[u8], revision:[u8]) -> str
+        needs { breakwater.Device } fails { breakwater.Fault } {
+    let state=req.view
+    if req.camera>1 || req.x>=1920 || req.y>=1080 || state.revision<1 || state.revision>2 ||
+       state.rail_mm!=900 || state.angle< -105.0 || state.angle>0.0 || req.file=="" ||
+       req.tick>1000000000000 || req.sample!=800*req.tick {
+        return "{\"ok\":false,\"code\":\"bad_picture\"}"
+    }
+    if state.revision<e.revision(2) || (state.attached && e.count()==3) {
+        e.reset()?
+    }
+    if e.count()==0 { attach(mut e,base,[0.0])? }
+    if state.revision==2 && e.revision(2)==1 { e.glb(2,2,revision,"Lid.")? }
+    if state.attached {
+        let pivot=v(-0.514,1.126,0.173)
+        let pose=origin().hinged(pivot,breakwater.yaw(state.angle.to_f32()*0.01745329252))
+        e.place(breakwater.Instance { id:102,asset:2,pose,wear:0.31 })?
+    } else if e.count()==4 { e.detach(102)? }
+    let amount=if state.attached { -state.angle.to_f32()/105.0 } else { 1.0f32 }
+    let stamp=e.audio.now()
+    show(mut e,amount,((req.tick/2)%1000000).to_u32(),req.camera==1)?
+    let hit=e.pick(req.x,req.y)?
+    e.capture(req.file)?
+    assert stamp==e.audio.now()
+    std.json.encode(Receipt { serial:req.serial,tick:req.tick,sample:req.sample,camera:req.camera,x:req.x,y:req.y,
+                              hit:hit.instance,material:hit.material,depth:hit.depth,revision:e.revision(2).to_u32() })
+}
+
+priv fn serve() -> breakwater.Engine
+        needs { breakwater.Device, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, breakwater.Fault } {
+    let base=std.sys.Fs.read("panel.glb")?
+    let other=std.sys.Fs.read("revision.glb")?
+    let e=breakwater.open(1920,1080,breakwater.REQUIRE_NVIDIA)?
+    errdefer breakwater.abandon(move e)
+    let info=std.json.encode(Profile { device:e.info()?,inputs:["panel.glb","revision.glb"] })
+    let line=std.bytes.Bytes.new()
+    while true {
+        let chunk=std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in(mut chunk)?==0 { return e }
+        for byte in chunk.view_of() {
+            if byte==10 {
+                let text=line.to_str() ?? ""
+                line.clear()
+                let req=std.json.decode<Request>(text) catch {
+                    std.json.Bad { .. } => {
+                        std.sys.Stdio.write_out("{\"ok\":false,\"code\":\"bad_request\"}\n")?
+                        continue
+                    }
+                }
+                if req.op=="close" { return e }
+                let response=if req.op=="describe" { info.clone() }
+                             else if req.op=="picture" {
+                                 picture(mut e,req,base,other) catch {
+                                     breakwater.Fault { message, .. } =>
+                                         std.json.encode(Failed { detail:message.clone() })
+                                 }
+                             }
+                             else { "{\"ok\":false,\"code\":\"unknown_command\"}" }
+                std.sys.Stdio.write_out("$response\n")?
+            } else {
+                if line.len()>=8388608 { return e }
+                line.push_byte(byte)
+            }
+        }
+    }
+    e
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, breakwater.Fault } {
+    provide { breakwater.Device } {
+        let e=serve()?
+        breakwater.close(move e)?
+        std.sys.Stdio.write_out("{\"ok\":true,\"closing\":true}\n")?
+    }
+}

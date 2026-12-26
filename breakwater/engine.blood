@@ -1,0 +1,203 @@
+namespace breakwater
+
+/// The owner thread holds the engine from open until close. All buffers are borrowed
+/// only for the duration of a call. Asset and instance IDs have separate namespaces.
+pub linear struct Engine {
+    priv device: u64
+    priv revisions: Map<u64,u64>
+    priv highest: Map<u64,u64>
+    priv slots: Map<u64,u64>
+    priv items: Vec<Instance>
+    priv rendered: bool
+    pub audio: Mixer
+    pub clock: Cadence
+    pub input: Input
+}
+
+pub fn open(width: u32, height: u32, flags: u32) -> Engine needs { Device } fails { Fault } {
+    if Device.abi() != ABI { fail problem(1,"open",0,"incompatible device ABI") }
+    let clock = cadence(30,1)?
+    let device = Device.open(ABI,width,height,flags)
+    if device == 0 { fail diagnostic(2,"open",0) }
+    Engine { device, revisions:Map.new(), highest:Map.new(), slots:Map.new(), items:[],
+             rendered:false, audio:mixer(), clock, input:Input {} }
+}
+
+priv fn Engine.live(e: Engine) fails { Fault } {
+    if e.device == 0 { fail problem(3,"device",0,"already closed") }
+}
+
+pub fn Engine.info(e: Engine) -> str needs { Device } fails { Fault } {
+    e.live()?
+    let bytes: Vec<u8> = Vec.filled(1024,0)
+    let n = Device.info(e.device,mut bytes)
+    if n == 0 { fail diagnostic(3,"info",0) }
+    std.text.from_utf8_lossy(bytes[0..n])
+}
+
+pub fn Engine.count(e: Engine) -> u64 { e.items.len() }
+
+pub fn Engine.revision(e: Engine, asset: u64) -> u64 {
+    e.revisions.get(asset) ?? 0
+}
+
+priv fn Engine.accept(e: Engine, asset: u64, revision: u64) fails { Fault } {
+    e.live()?
+    if asset == 0 || revision <= (e.highest.get(asset) ?? 0) {
+        fail problem(4,"replace",asset,"expected a nonzero ID and a newer revision")
+    }
+}
+
+/// Only commit the new revision after the decoder and GPU have accepted the entire group.
+pub fn Engine.glb(mut e: Engine, asset: u64, revision: u64, bytes: [u8], prefix: str)
+        needs { Device } fails { Fault } {
+    e.accept(asset,revision)?
+    checked(Device.glb(e.device,asset,bytes,std.bytes.of_str(prefix)),"glb",asset)?
+    e.highest.insert(asset,revision)
+    e.revisions.insert(asset,revision)
+    e.rendered = false
+}
+
+pub fn Engine.mesh(mut e: Engine, asset: u64, revision: u64, vertices: [Vertex],
+                   indices: [u32], surface: Surface) needs { Device } fails { Fault } {
+    e.accept(asset,revision)?
+    checked(Device.mesh(e.device,asset,vertices,indices,surface),"mesh",asset)?
+    e.highest.insert(asset,revision)
+    e.revisions.insert(asset,revision)
+    e.rendered = false
+}
+
+pub fn Engine.drop_asset(mut e: Engine, asset: u64) needs { Device } fails { Fault } {
+    e.live()?
+    for item in e.items {
+        if item.asset == asset { fail problem(5,"drop",asset,"still in use") }
+    }
+    checked(Device.drop_asset(e.device,asset),"drop",asset)?
+    let _ = e.revisions.remove(asset)
+}
+
+pub fn Engine.instance(e: Engine, id: u64) -> Instance fails { Fault } {
+    e.live()?
+    let slot = e.slots.get(id) catch { std.NotFound { .. } => fail problem(6,"instance",id,"missing instance") }
+    e.items[slot]
+}
+
+pub fn Engine.place(mut e: Engine, item: Instance) fails { Fault } {
+    e.live()?
+    if item.id == 0 || !item.pose.valid() || !item.tint.finite() ||
+       !item.emission_scale.is_finite() || item.emission_scale < 0.0 ||
+       !item.wear.is_finite() || item.wear < 0.0 || item.wear > 1.0 {
+        fail problem(7,"place",item.id,"invalid instance or transform")
+    }
+    if e.revision(item.asset) == 0 { fail problem(6,"place",item.asset,"missing asset") }
+    if e.slots.get_cloned(item.id) is .Some(slot) {
+        e.items[slot] = item
+    } else {
+        e.slots.insert(item.id,e.items.len())
+        e.items.push(item)
+    }
+    e.rendered = false
+}
+
+pub fn Engine.detach(mut e: Engine, id: u64) fails { Fault } {
+    e.live()?
+    let .Some(slot) = e.slots.remove(id) else { fail problem(6,"detach",id,"missing instance") }
+    let _ = e.items.swap_remove(slot) catch { std.NotFound { .. } => fail problem(8,"detach",id,"corrupt index") }
+    if slot < e.items.len() { e.slots.insert(e.items[slot].id,slot) }
+    e.rendered = false
+}
+
+/// Replace the persistent batch for subsequent draws. Two empty slices clear it.
+pub fn Engine.overlay(mut e: Engine, vertices: [OverlayVertex], indices: [u32])
+        needs { Device } fails { Fault } {
+    e.live()?
+    checked(Device.overlay(e.device,vertices,indices),"overlay",0)?
+    e.rendered = false
+}
+
+/// Replace the complete list of local lights. Up to 16 lamps, four with shadow=1.
+/// Passing an empty list clears it. View.point remains a separate unshadowed light.
+pub fn Engine.lights(mut e: Engine, lamps: [Lamp]) needs { Device } fails { Fault } {
+    e.live()?
+    checked(Device.lights(e.device,lamps),"lights",0)?
+    e.rendered = false
+}
+
+/// Steady clock with arbitrary origin. Queue depth excludes unobservable driver latency.
+pub fn Engine.status(e: Engine) -> Status needs { Device } fails { Fault } {
+    e.live()?
+    let state = Status {}
+    checked(Device.status(e.device,mut state),"status",0)?
+    state
+}
+
+pub fn Engine.draw(mut e: Engine, view: View) needs { Device } fails { Fault } {
+    e.live()?
+    e.rendered = false
+    if !view.valid() { fail problem(7,"draw",0,"invalid camera or lighting") }
+    checked(Device.draw(e.device,view,e.items),"draw",0)?
+    e.rendered = true
+}
+
+pub fn Engine.capture(e: Engine, path: str) needs { Device } fails { Fault } {
+    e.live()?
+    if !e.rendered { fail problem(9,"capture",0,"draw current scene first") }
+    checked(Device.capture(e.device,std.bytes.of_str(path)),"capture",0)?
+}
+
+pub fn Engine.pick(e: Engine, x: u32, y: u32) -> Hit needs { Device } fails { Fault } {
+    e.live()?
+    if !e.rendered { fail problem(9,"pick",0,"draw current scene first") }
+    let hit = Hit {}
+    checked(Device.pick(e.device,x,y,mut hit),"pick",0)?
+    hit
+}
+
+pub fn Engine.poll(mut e: Engine) needs { Device } fails { Fault } {
+    e.live()?
+    let input = Input {}
+    checked(Device.poll(e.device,mut input),"poll",0)?
+    e.input.accumulate(input)
+}
+
+/// Sleep until the next window event or the timeout, then drain pending events
+/// into the same accumulator as poll. Zero means poll. Maximum wait is 1000 ms.
+pub fn Engine.wait(mut e: Engine, timeout_ms: u32) needs { Device } fails { Fault } {
+    e.live()?
+    let input = Input {}
+    checked(Device.wait(e.device,timeout_ms,mut input),"wait",0)?
+    e.input.accumulate(input)
+}
+
+pub fn Engine.queue(e: Engine, samples: [f32]) needs { Device } fails { Fault } {
+    e.live()?
+    checked(Device.queue(e.device,samples),"audio",0)?
+}
+
+priv fn Engine.forget(mut e: Engine) {
+    e.revisions.clear()
+    e.highest.clear()
+    e.slots.clear()
+    e.items.clear()
+    e.rendered = false
+    e.input = Input {}
+    e.clock.reset()
+    e.audio.reset()
+}
+
+pub fn Engine.reset(mut e: Engine) needs { Device } fails { Fault } {
+    e.live()?
+    checked(Device.clear(e.device),"reset",0)?
+    e.forget()
+}
+
+pub fn close(move e: Engine) needs { Device } fails { Fault } {
+    let Engine { device, .. } = e
+    checked(Device.close(device),"close",0)?
+}
+
+/// For errdefer only. An earlier error must survive teardown.
+pub fn abandon(move e: Engine) needs { Device } {
+    let Engine { device, .. } = e
+    let _ = Device.close(device)
+}

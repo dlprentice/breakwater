@@ -1,0 +1,6 @@
+Package {
+    name: "first"
+    version: "0.1.0"
+    entry: "first.main"
+    deps: [Dep { name: "breakwater", source: .Path { path: "../breakwater" }, allow_ffi: true }]
+}

@@ -1,0 +1,169 @@
+namespace breakwater
+
+test "NTSC rational cadence doesn't drift, 30 Hz consumes exactly 1600" {
+    let c = cadence(30000,1001)?
+    let n = 0u64
+    for i in 0..30000 { n += c.next().to_u64() }
+    assert n == 48048000
+    let t = cadence(30,1)?
+    for i in 0..120 { assert t.next() == 1600 }
+}
+
+test "a 3969-frame voice ends at the same sample across regular and deferred reads" {
+    let fixed = mixer()
+    let other = mixer()
+    let pcm: Vec<f32> = Vec.filled(3969,0.25)
+    let copy = pcm.clone()
+    let a = fixed.clip(move pcm)?
+    let b = other.clip(move copy)?
+    let source = Emitter { position:v3(1.0,0.0,0.0) }
+    let listener = Listener { position:v3(0.0,0.0,0.0) }
+    fixed.start(0,8,a,source,false)?
+    other.start(0,8,b,source,false)?
+    let regular: Vec<f32> = []
+    let deferred: Vec<f32> = []
+    for i in 0..5 {
+        let block = fixed.mix(800,listener)?
+        regular.append_move(move block)
+    }
+    // Nothing is advanced by a host that hasn't requested samples yet.
+    assert other.now()==0 && other.mix(0,listener)?.len()==0
+    for count in [1600u32,701,1667] {
+        let block = other.mix(count,listener)?
+        deferred.append_move(move block)
+    }
+    assert other.now()==3968 && other.playing()==1
+    let last = other.mix(1,listener)?
+    deferred.append_move(move last)
+    assert other.now()==3969 && other.playing()==0
+    let tail = other.mix(31,listener)?
+    deferred.append_move(move tail)
+    assert fixed.now()==4000 && other.now()==4000 && fixed.playing()==0
+    assert regular==deferred && regular[7937]==0.25 && regular[7939]==0.0
+}
+
+test "timestamp edges, held loop, same-sample gain, end drain and reset" {
+    let mix = mixer()
+    let pcm: Vec<f32> = [1.0,0.5,0.25,0.0]
+    let clip = mix.clip(move pcm)?
+    let position = v3(1.0,0.0,0.0)
+    let emitter = Emitter { position }
+    let listener = Listener { position:v3(0.0,0.0,0.0) }
+    mix.stop(1604,11)?
+    mix.start(1599,11,clip,emitter,true)?
+    mix.adjust(1600,11,Emitter { position, gain:0.5 })?
+    let a = mix.mix(1600,listener)?
+    assert a.len() == 3200 && a[3197] == 0.0
+    assert a[3198] == 0.0 && a[3199] == 1.0
+    let b = mix.mix(5,listener)?
+    assert b[0] == 0.0 && b[1] == 0.25 && b[3] == 0.125
+    assert b[7] == 0.5 && b[9] == 0.0
+    assert mix.playing() == 0 && mix.now() == 1605
+    mix.start(1610,23,clip,emitter,false)?
+    let c = mix.mix(9,listener)?
+    assert c[11] == 1.0 && mix.playing() == 0
+    mix.start(1614,44,clip,emitter,true)?
+    let _ = mix.mix(2,listener)?
+    assert mix.playing() == 1
+    mix.reset()
+    assert mix.now() == 0 && mix.playing() == 0
+    let d = mix.mix(32,listener)?
+    for value in d { assert value == 0.0 }
+    assert wave(d)?.len() == 172
+}
+
+test "reset cancels a future start even if clip IDs are reused" {
+    let m = mixer()
+    let signal: Vec<f32> = [0.75]
+    let replacement = signal.clone()
+    let clip = m.clip(move signal)?
+    m.start(12,19,clip,Emitter { position:v3(0.0,0.0,0.0) },true)?
+    m.reset()
+    let renewed = m.clip(move replacement)?
+    assert renewed == clip
+    let frames = m.mix(19,Listener { position:v3(0.0,0.0,0.0) })?
+    for x in frames { assert x == 0.0 }
+    assert m.playing() == 0
+}
+
+test "one stereo voice keeps its channels across wraps, gain, listener changes and stop" {
+    let m = mixer()
+    let pair: Vec<f32> = [1.0,-0.25,0.5,-0.75]
+    let clip = m.stereo_clip(move pair)?
+    m.start_stereo(1,31,clip,1.0,true)?
+    m.gain(3,31,0.5)?
+    m.stop(6,31)?
+    let a = m.mix(3,Listener { position:v3(0.0,0.0,0.0) })?
+    assert a[0] == 0.0 && a[1] == 0.0 && a[2] == 1.0 && a[3] == -0.25
+    assert a[4] == 0.5 && a[5] == -0.75 && m.playing() == 1
+    let b = m.mix(4,Listener { position:v3(150.0,0.0,14.0), rotation:yaw(3.0) })?
+    assert b[0] == 0.5 && b[1] == -0.125 && b[2] == 0.25 && b[3] == -0.375
+    assert b[4] == 0.5 && b[5] == -0.125 && b[6] == 0.0 && b[7] == 0.0
+    assert m.playing() == 0 && m.now() == 7
+}
+
+test "two plays of the same stereo clip have independent cursors across a mid-block replacement" {
+    let m = mixer()
+    let looped: Vec<f32> = [0.5,-0.25,0.25,0.75,-0.125,0.125]
+    let one_shot: Vec<f32> = [0.5]
+    let bed = m.stereo_clip(move looped)?
+    let mono = m.clip(move one_shot)?
+    let listener = Listener { position:v3(0.0,0.0,0.0) }
+    m.start_stereo(0,1,bed,1.0,true)?
+    m.start_stereo(1,2,bed,0.5,false)?
+    m.start(2,1,mono,Emitter { position:v3(-1.0,0.0,0.0) },false)?
+    let first = m.mix(1,listener)?
+    assert first[0] == 0.5 && first[1] == -0.25
+    let tail = m.mix(4,listener)?
+    assert tail[0] == 0.5 && tail[1] == 0.625
+    assert tail[2] == 0.625 && tail[3] == 0.375
+    assert tail[4] == -0.0625 && tail[5] == 0.0625
+    assert tail[6] == 0.0 && tail[7] == 0.0 && m.playing() == 0
+}
+
+test "mono emitter and stereo ambience share an exact time and separate IDs" {
+    let m = mixer()
+    let stereo: Vec<f32> = [0.125,0.5]
+    let pcm: Vec<f32> = [0.25]
+    let bed = m.stereo_clip(move stereo)?
+    let mono = m.clip(move pcm)?
+    let listener = Listener { position:v3(0.0,0.0,0.0) }
+    let right = Emitter { position:v3(1.0,0.0,0.0) }
+    m.start_stereo(0,9,bed,1.0,true)?
+    m.start(400,8,mono,right,false)?
+    m.stop(401,9)?
+    let block = m.mix(402,listener)?
+    assert block[798] == 0.125 && block[799] == 0.5
+    assert block[800] == 0.125 && block[801] == 0.75
+    assert block[802] == 0.0 && block[803] == 0.0
+    assert m.playing() == 0
+    let pair = stereo_wave(wave([0.5,-0.5,-0.25,0.125])?)?
+    assert pair.len() == 4 && pair[0] > 0.49 && pair[1] < -0.49
+    let bad: Vec<f32> = [0.5]
+    let id = m.stereo_clip(move bad) catch { Fault { .. } => 0 }
+    assert id == 0
+}
+
+test "one 4000-frame block and irregular splits give identical output" {
+    let a = mixer()
+    let b = mixer()
+    let x: Vec<f32> = [1.0,-0.25,0.5,-0.75]
+    let y = x.clone()
+    let ai = a.clip(move x)?
+    let bi = b.clip(move y)?
+    let listener = Listener { position:v3(1.0,0.0,0.0) }
+    let e = Emitter { position:v3(0.0,0.0,-2.0), gain:0.31, pitch:0.79, cutoff:1800.0 }
+    a.start(9,1,ai,e,true)?
+    b.start(9,1,bi,e,true)?
+    a.stop(3786,1)?
+    b.stop(3786,1)?
+    let whole = a.mix(4000,listener)?
+    let parts: Vec<f32> = []
+    for count in [9u32,10,351,1640,1776,214] {
+        let v = b.mix(count,listener)?
+        parts.append_move(move v)
+    }
+    assert parts == whole
+    assert parts[18] > parts[19]
+    assert wave(whole)? == wave(parts)?
+}

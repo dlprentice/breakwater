@@ -1,0 +1,142 @@
+namespace breakwater
+
+@repr(C) @derive(Copy)
+pub struct V3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+
+pub fn V3.finite(p: V3) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
+}
+pub fn V3.plus(p: V3, q: V3) -> V3 { v3(p.x+q.x, p.y+q.y, p.z+q.z) }
+pub fn V3.minus(p: V3, q: V3) -> V3 { v3(p.x-q.x, p.y-q.y, p.z-q.z) }
+pub fn V3.times(p: V3, k: f32) -> V3 { v3(p.x*k, p.y*k, p.z*k) }
+pub fn V3.dot(p: V3, q: V3) -> f32 { p.x*q.x + p.y*q.y + p.z*q.z }
+pub fn V3.cross(p: V3, q: V3) -> V3 {
+    v3(p.y*q.z-p.z*q.y, p.z*q.x-p.x*q.z, p.x*q.y-p.y*q.x)
+}
+pub fn V3.length(p: V3) -> f32 { p.dot(p).sqrt() }
+
+@repr(C) @derive(Copy)
+pub struct Rotation {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub w: f32 = 1.0
+}
+
+/// A positive angle takes -Z towards -X. Angles are radians.
+pub fn yaw(angle: f32) -> Rotation {
+    Rotation { y: (angle*0.5).sin(), w: (angle*0.5).cos() }
+}
+
+pub fn Rotation.valid(q: Rotation) -> bool {
+    let length2 = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w
+    (length2 - 1.0).abs() <= 0.0002
+}
+
+pub fn Rotation.apply(q: Rotation, p: V3) -> V3 {
+    let v = v3(q.x,q.y,q.z)
+    let t = v.cross(p).times(2.0)
+    p.plus(t.times(q.w)).plus(v.cross(t))
+}
+
+pub fn Rotation.compose(q: Rotation, child: Rotation) -> Rotation {
+    let a = v3(q.x,q.y,q.z)
+    let b = v3(child.x,child.y,child.z)
+    let r = a.times(child.w).plus(b.times(q.w)).plus(a.cross(b))
+    Rotation { x:r.x, y:r.y, z:r.z, w:q.w*child.w-a.dot(b) }
+}
+
+@repr(C) @derive(Copy)
+pub struct Pose {
+    pub position: V3 = V3 { x:0.0, y:0.0, z:0.0 }
+    pub rotation: Rotation = Rotation {}
+    pub pivot: V3 = V3 { x:0.0, y:0.0, z:0.0 }
+    pub scale: f32 = 1.0
+}
+
+pub fn Pose.valid(p: Pose) -> bool {
+    p.position.finite() && p.pivot.finite() && p.rotation.valid() &&
+        p.scale.is_finite() && p.scale > 0.000001
+}
+
+pub fn Pose.point(p: Pose, v: V3) -> V3 {
+    p.position.plus(p.rotation.apply(v.minus(p.pivot).times(p.scale)))
+}
+
+/// Rotate the existing geometry about its authored pivot, preserving the parent's pose.
+pub fn Pose.hinged(p: Pose, pivot: V3, local_rotation: Rotation) -> Pose {
+    Pose { position:p.point(pivot), rotation:p.rotation.compose(local_rotation), pivot, scale:p.scale }
+}
+
+@repr(C) @derive(Copy)
+pub struct Camera {
+    pub eye: V3
+    pub target: V3
+    pub up: V3 = V3 { x:0.0, y:1.0, z:0.0 }
+    pub vertical_fov: f32 = 0.92
+    pub near: f32 = 0.035
+    pub far: f32 = 2000.0
+}
+
+pub fn Camera.valid(c: Camera) -> bool {
+    let forward = c.target.minus(c.eye)
+    c.eye.finite() && c.target.finite() && c.up.finite() && forward.length() > 0.000001 &&
+        forward.cross(c.up).length() > 0.000001 && c.near > 0.0 && c.near < c.far &&
+        c.far.is_finite() && c.vertical_fov > 0.01 && c.vertical_fov < 3.13
+}
+
+@repr(C) @derive(Copy)
+pub struct View {
+    pub camera: Camera
+    pub sun_direction: V3 = V3 { x:-0.58, y:0.84, z:0.53 }
+    pub sunlight: V3 = V3 { x:5.8, y:4.85, z:3.85 }
+    pub sky: V3 = V3 { x:0.35, y:0.52, z:0.73 }
+    pub exposure: f32 = 1.0
+    pub time_seconds: f32 = 0.0
+    pub fog: f32 = 0.002
+    pub shadow_extent: f32 = 5.0
+    pub style: u32 = 0
+    pub point: V3 = V3 { x:0.0, y:0.0, z:0.0 }
+    pub intensity: V3 = V3 { x:0.0, y:0.0, z:0.0 }
+}
+
+pub fn View.valid(v: View) -> bool {
+    v.camera.valid() && v.sun_direction.finite() && v.sun_direction.length() > 0.0001 &&
+        v.sunlight.finite() && v.sky.finite() && v.exposure.is_finite() && v.exposure > 0.0 &&
+        v.time_seconds.is_finite() && v.fog.is_finite() && v.fog >= 0.0 &&
+        v.shadow_extent.is_finite() && v.shadow_extent > 0.01 &&
+        v.point.finite() && v.intensity.finite()
+}
+
+test "swing around a local point on a rotated, translated and scaled parent" {
+    let parent = Pose { position:v3(-2.4,3.1,4.7), rotation:yaw(0.31), scale:2.2 }
+    let pivot = v3(-0.514,1.126,0.173)
+    let lid = parent.hinged(pivot,yaw(-1.5707963))
+    assert lid.point(pivot).minus(parent.point(pivot)).length() < 0.00001
+    let at_tip = lid.point(pivot.plus(v3(1.0,0.0,0.0)))
+    assert at_tip.minus(parent.point(pivot.plus(v3(0.0,0.0,1.0)))).length() < 0.00001
+}
+
+test "a tilted parent rotates a hinged tip on another axis" {
+    // +90 degrees around X takes (x,y,z) to (x,-z,y). -90 around Y
+    // turns the extending +X tip towards +Z first, so it must drop in world Y.
+    let tilt = Rotation { x:0.70710678, w:0.70710678 }
+    let parent = Pose { position:v3(3.0,7.0,-5.0), rotation:tilt, scale:2.0 }
+    let lid = parent.hinged(v3(0.25,0.5,-0.75),yaw(-1.5707963))
+    assert lid.point(v3(0.25,0.5,-0.75)).minus(v3(3.5,8.5,-4.0)).length() < 0.00001
+    assert lid.point(v3(1.5,0.5,-0.75)).minus(v3(3.5,6.0,-4.0)).length() < 0.00001
+}
+
+test "reject singular projection and pose" {
+    let eye = v3(1.0,0.0,0.0)
+    let c = Camera { eye, target:eye }
+    assert !c.valid()
+    let invalid = Pose { rotation:Rotation { w:0.1 } }
+    assert !invalid.valid()
+}

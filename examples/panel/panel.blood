@@ -1,0 +1,192 @@
+use baku;
+
+// The author-facing convention throughout this file is metres, Y up, Z toward camera.
+// Positions only cross into Baku space at the primitive helpers below.
+priv fn finish(s: baku.Scene, live: bool, n: str, spec: baku.Pbr) -> baku.Mat needs { baku.Baku } fails { baku.BaError } {
+    if live { return s.find_material(n)?.update(spec)? }
+    s.material(n,spec)?
+}
+
+priv fn discard(s: baku.Scene,n: str) needs { baku.Baku } fails { baku.BaError } {
+    if s.find_object(n)? is .Some(o) { let _ = o.delete()? }
+}
+
+priv fn block(s: baku.Scene, n: str, m: baku.Mat, x: f32, y: f32, z: f32,
+              w: f32, h: f32, d: f32, r: f32) needs { baku.Baku } fails { baku.BaError } {
+    if s.find_object(n)? is .Some(o) {
+        if baku.arg_bool("parameter_edit",false) {
+            let _ = o.at(x,-z,y)?.mat(m)?
+            return
+        }
+        let _ = o.delete()?
+    }
+    let _ = s.rounded_box(n,w,d,h,r,4)?.at(x,-z,y)?.uv_unwrap("UVMap","box",0.0)?.mat(m)?
+}
+
+priv fn stud(s: baku.Scene, n: str, m: baku.Mat, x: f32, y: f32, z: f32,
+             r: f32, d: f32, sides: u32) needs { baku.Baku } fails { baku.BaError } {
+    if s.find_object(n)? is .Some(o) {
+        if baku.arg_bool("parameter_edit",false) {
+            let _ = o.at(x,-z,y)?.mat(m)?
+            return
+        }
+        let _ = o.delete()?
+    }
+    let _ = s.cylinder(n,r,d,sides)?.rot(1.5707963,0.0,0.0)?.at(x,-z,y)?.uv_unwrap("UVMap","box",0.0)?.mat(m)?
+}
+
+priv fn pipe(s: baku.Scene, n: str, m: baku.Mat, x: f32, y: f32, z: f32,
+             r: f32, length: f32) needs { baku.Baku } fails { baku.BaError } {
+    if s.find_object(n)? is .Some(o) {
+        if baku.arg_bool("parameter_edit",false) {
+            let _ = o.at(x,-z,y)?.mat(m)?
+            return
+        }
+        let _ = o.delete()?
+    }
+    let _ = s.cylinder(n,r,length,32)?.at(x,-z,y)?.uv_unwrap("UVMap","box",0.0)?.mat(m)?
+}
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    if baku.arg_bool("snapshot",false) { return }
+    let hinge = baku.arg_f32("hinge",-0.514)
+    let rough = baku.arg_f32("rough",0.335)
+    let seal = baku.arg_f32("seal",0.045)
+    let revision = baku.arg_u32("revision",1)
+    let live = s.find_object("Frame.Back")?.is_some()
+    let paint = finish(s,live,"DeepTeal",baku.pbr(0.022,0.198,0.22,0.21,rough))?
+    let inset = finish(s,live,"Lagoon",baku.pbr(0.039,0.288,0.287,0.19,0.42))?
+    let iron = finish(s,live,"Gunmetal",baku.pbr(0.124,0.175,0.188,0.68,0.408))?
+    let wall = finish(s,live,"Enamel",baku.pbr(0.225,0.306,0.301,0.24,0.56))?
+    let shade = finish(s,live,"Inside",baku.pbr(0.038,0.067,0.075,0.16,0.57))?
+    let steel = finish(s,live,"Steel",baku.pbr(0.46,0.54,0.565,0.91,0.28))?
+    let black = finish(s,live,"Rubber",baku.pbr(0.009,0.015,0.018,0.02,0.63))?
+    let brass = finish(s,live,"Brass",baku.pbr(0.81,0.432,0.113,0.93,0.32))?
+    let orange = finish(s,live,"Ochre",baku.pbr(0.97,0.37,0.037,0.13,0.38))?
+    let ivory = finish(s,live,"Cream",baku.pbr(0.848,0.812,0.629,0.03,0.49))?
+    let signal = finish(s,live,"Heat",baku.pbr(0.95,0.136,0.012,0.0,0.21).emit(1.0,0.126,0.012,6.0))?
+
+    block(s,"Frame.Back",shade,0.12,1.10,-0.268,13.0,8.4,0.13,0.026)?
+    block(s,"Frame.West",wall,-3.33,1.10,-0.113,5.52,8.4,0.223,0.022)?
+    block(s,"Frame.East",wall,3.57,1.10,-0.113,5.52,8.4,0.223,0.022)?
+    for side in 0..2 {
+        let sign = side.to_f32()*2.0-1.0
+        let x = 0.12+sign*0.628
+        let y = 1.10+sign*0.533
+        block(s,"Frame.Plate$side",wall,0.12,1.10+sign*2.31,-0.114,1.373,3.60,0.216,0.017)?
+        block(s,"Frame.Sill$side",iron,0.12,y,-0.071,1.11,0.141,0.256,0.017)?
+        block(s,"Frame.Jamb$side",iron,x,1.10,-0.071,0.141,1.213,0.256,0.017)?
+        block(s,"Frame.HSeal$side",black,0.12,1.10+sign*0.484,0.063,1.07,0.045,0.016,0.007)?
+        block(s,"Frame.VSeal$side",black,0.12+sign*0.543,1.10,0.063,0.045,1.01,0.016,0.007)?
+        if s.find_object("Frame.HSeal$side")? is .Some(o) { let _ = o.scale(1.0,1.0,seal/0.045)? }
+        if s.find_object("Frame.VSeal$side")? is .Some(o) { let _ = o.scale(seal/0.045,1.0,1.0)? }
+        for i in 0..6 {
+            let hole = -0.357 + i.to_f32()*0.19
+            stud(s,"Frame.Bolt$side-$i",steel,hole,1.10+sign*0.576,0.063,0.014,0.016,6)?
+            stud(s,"Frame.Washer$side-$i",black,hole,1.10+sign*0.576,0.058,0.019,0.004,24)?
+        }
+        let k = 1.10+sign*0.301
+        block(s,"Frame.Bracket$side",iron,hinge-0.034,k,0.101,0.079,0.267,0.09,0.015)?
+        pipe(s,"Frame.Pin$side",steel,hinge,k,0.173,0.023,0.272)?
+        for j in 0..2 {
+            let end = k+0.102*(j.to_f32()*2.0-1.0)
+            pipe(s,"Frame.Bearing$side-$j",brass,hinge,end,0.173,0.043,0.058)?
+            stud(s,"Frame.Lock$side-$j",steel,hinge-0.051,end,0.153,0.014,0.021,6)?
+        }
+        pipe(s,"Lid.Knuckle$side",iron,hinge,k,0.173,0.042,0.138)?
+        block(s,"Lid.Strap$side",iron,hinge+0.141,k,0.164,0.29,0.106,0.036,0.012)?
+        for j in 0..2 {
+            stud(s,"Lid.Nut$side-$j",steel,hinge+0.112+0.121*j.to_f32(),k,0.194,0.021,0.025,6)?
+        }
+        block(s,"Frame.Strut$side",iron,-0.891+side.to_f32()*2.417,1.03,0.015,0.087,8.5,0.102,0.016)?
+        pipe(s,"Frame.Tube$side",brass,0.015+0.083*side.to_f32(),1.1,-0.117,0.032,0.91)?
+        block(s,"Frame.Clip$side",iron,0.058,1.10+sign*0.30,-0.11,0.20,0.033,0.098,0.007)?
+    }
+
+    block(s,"Lid.Plate",paint,0.12,1.10,0.108,1.192,1.038,0.077,0.031)?
+    // Folded inner skin, seal, two hinge straps and the latch cam are visible when open.
+    block(s,"Lid.Inner",iron,0.12,1.10,0.065,0.977,0.838,0.044,0.019)?
+    block(s,"Lid.Liner",wall,0.12,1.10,0.044,0.913,0.774,0.018,0.008)?
+    for side in 0..2 {
+        let sign = side.to_f32()*2.0-1.0
+        let sy = 1.10+sign*0.30
+        block(s,"Lid.Return$side",steel,-0.215,sy,0.031,0.395,0.062,0.025,0.01)?
+        block(s,"Lid.Flange$side",black,0.12,1.10+sign*0.444,0.064,1.035,0.017,0.013,0.004)?
+        block(s,"Lid.Seal$side",black,0.12+sign*0.511,1.10,0.064,0.017,0.903,0.013,0.004)?
+        for j in 0..3 {
+            stud(s,"Lid.InnerNut$side-$j",brass,-0.335+j.to_f32()*0.127,sy,0.017,0.017,0.018,6)?
+        }
+        let cy = 1.10+sign*0.21
+        stud(s,"Lid.Collar$side",black,0.539,cy,0.032,0.067,0.027,32)?
+        stud(s,"Lid.Cam$side",brass,0.539,cy,0.01,0.05,0.033,32)?
+        stud(s,"Lid.Socket$side",steel,0.539,cy,-0.01,0.026,0.02,6)?
+    }
+    block(s,"Lid.Service",shade,0.067,1.16,0.031,0.45,0.284,0.018,0.008)?
+    block(s,"Lid.Warn",orange,0.067,1.245,0.021,0.389,0.052,0.008,0.003)?
+    for i in 0..4 {
+        let len = 0.343 - (i%3).to_f32()*0.066
+        block(s,"Lid.Instruction$i",ivory,0.249-len*0.5,1.178-i.to_f32()*0.034,0.021,len,0.009,0.005,0.002)?
+    }
+    let lock = if revision == 1 { brass } else { orange }
+    block(s,"Lid.Link",lock,0.545,1.10,0.001,0.038,0.342,0.028,0.009)?
+    block(s,"Lid.Paddle",lock,0.397,1.10,-0.005,0.307,0.061,0.034,0.012)?
+    block(s,"Lid.Raised",inset,0.128,1.10,0.145,0.571,0.81,0.054,0.025)?
+    block(s,"Lid.Recess",paint,0.128,1.10,0.169,0.504,0.749,0.022,0.01)?
+    for i in 0..3 {
+        let x = -0.017+i.to_f32()*0.143
+        block(s,"Lid.Spline$i",inset,x,1.075,0.18,0.061,0.462,0.031,0.015)?
+        block(s,"Lid.Tab$i",ivory,x,1.386,0.182,0.089,0.02,0.006,0.002)?
+    }
+    block(s,"Lid.Label",brass,0.12,0.782,0.181,0.24,0.055,0.009,0.004)?
+    for i in 0..7 {
+        block(s,"Lid.Tick$i",black,0.032+i.to_f32()*0.029,0.782,0.187,0.013,0.021,0.004,0.001)?
+    }
+    for i in 0..2 {
+        let y = 0.89 + i.to_f32()*0.42
+        stud(s,"Lid.Escutcheon$i",iron,0.561,y,0.159,0.079,0.041,40)?
+        stud(s,"Lid.Ring$i",steel,0.561,y,0.181,0.063,0.017,36)?
+        stud(s,"Lid.Latch$i",brass,0.561,y,0.22,0.035,0.076,20)?
+        block(s,"Lid.Band$i",orange,0.561,y,0.25,0.083,0.08,0.064,0.018)?
+    }
+    if revision == 1 {
+        discard(s,"Lid.InsideGrip")?
+        discard(s,"Lid.Replacement")?
+        discard(s,"Lid.Inlay")?
+        pipe(s,"Lid.Handle",orange,0.561,1.10,0.25,0.033,0.42)?
+        pipe(s,"Lid.Grip",black,0.561,1.10,0.25,0.039,0.231)?
+        for i in 0..9 {
+            pipe(s,"Lid.Rib$i",iron,0.561,1.004+0.024*i.to_f32(),0.25,0.041,0.005)?
+        }
+    } else {
+        discard(s,"Lid.Handle")?
+        discard(s,"Lid.Grip")?
+        for i in 0..9 { discard(s,"Lid.Rib$i")? }
+        block(s,"Lid.Replacement",orange,0.561,1.10,0.255,0.102,0.485,0.077,0.027)?
+        block(s,"Lid.Inlay",ivory,0.561,1.10,0.295,0.048,0.31,0.006,0.002)?
+        block(s,"Lid.InsideGrip",orange,0.242,1.10,-0.024,0.09,0.198,0.051,0.019)?
+    }
+
+    block(s,"Cover.Rim",iron,1.115,1.086,0.04,0.499,1.183,0.132,0.031)?
+    block(s,"Cover.Panel",paint,1.115,1.086,0.111,0.443,1.119,0.049,0.017)?
+    for i in 0..7 {
+        let y = 0.811+i.to_f32()*0.077
+        block(s,"Cover.Slot$i",black,1.115,y,0.137,0.312,0.046,0.016,0.007)?
+        block(s,"Cover.Vent$i",inset,1.115,y+0.019,0.151,0.335,0.037,0.041,0.015)?
+    }
+    block(s,"Cover.Stripe",orange,1.115,1.458,0.137,0.3,0.039,0.008,0.003)?
+    for i in 0..4 {
+        let x = 0.941+(i%2).to_f32()*0.348
+        let y = 0.583+(i/2).to_f32()*0.999
+        stud(s,"Cover.Bolt$i",steel,x,y,0.148,0.015,0.029,6)?
+    }
+
+    // Leave room behind the closed latch, including the deeper replacement grip.
+    block(s,"Frame.Socket",iron,0.366,1.115,-0.182,0.306,0.493,0.049,0.02)?
+    stud(s,"Frame.Insulator",black,0.366,1.115,-0.139,0.122,0.057,48)?
+    stud(s,"Frame.Bezel",brass,0.366,1.115,-0.103,0.111,0.028,48)?
+    stud(s,"Marker.Lens",signal,0.366,1.115,-0.071,0.081,0.039,48)?
+    // A failing edit after scene changes must leave the previous scene available.
+    if baku.arg_bool("reject",false) {
+        fail baku.BaError { status: baku.BA_INVALID_HANDLE }
+    }
+}

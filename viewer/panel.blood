@@ -1,0 +1,82 @@
+namespace viewer
+
+priv fn v(x:f32,y:f32,z:f32) -> breakwater.V3 { breakwater.v3(x,y,z) }
+
+priv fn origin() -> breakwater.Pose {
+    let tilt = breakwater.Rotation { x:0.0489804, w:0.99879974 }
+    breakwater.Pose { position:v(-0.204,0.071,-0.108), rotation:breakwater.yaw(-0.17).compose(tilt) }
+}
+
+priv fn target() -> breakwater.V3 { origin().point(v(0.366,1.115,-0.071)) }
+
+priv fn camera(alt: bool) -> breakwater.Camera {
+    let eye = if alt { v(-0.16,2.41,2.60) } else { v(0.925,1.512,2.33) }
+    breakwater.Camera { eye, target:target(), vertical_fov:0.775, near:0.03, far:75.0 }
+}
+
+// Deterministic measurement input with a silent tail. Only for offline testing.
+priv fn meter() -> Vec<f32> {
+    let signal: Vec<f32> = []
+    let rand = 173u64
+    for i in 0..4800 {
+        rand = (rand*48271)%2147483647
+        let s = rand.to_f32()/1073741824.0 - 1.0
+        let envelope = std.f32.max(0.0,1.0-i.to_f32()/3600.0)
+        signal.push(s*envelope*0.45)
+    }
+    signal
+}
+
+priv fn source(fraction: f32) -> breakwater.Emitter {
+    breakwater.Emitter { position:origin().point(v(-0.238,1.115,-0.089)), gain:0.08+0.81*fraction,
+                          cutoff:420.0+16200.0*fraction, reference_distance:1.2 }
+}
+
+priv fn attach(mut e: breakwater.Engine, panel: [u8], signal: Vec<f32>)
+        needs { breakwater.Device } fails { breakwater.Fault } {
+    e.glb(1,1,panel,"Frame.")?
+    e.glb(2,1,panel,"Lid.")?
+    e.glb(3,1,panel,"Cover.")?
+    e.glb(4,1,panel,"Marker.")?
+    let parent = origin()
+    e.place(breakwater.Instance { id:101, asset:1, pose:parent, wear:0.15 })?
+    e.place(breakwater.Instance { id:102, asset:2, pose:parent, wear:0.31 })?
+    e.place(breakwater.Instance { id:103, asset:3, pose:parent, wear:0.19 })?
+    e.place(breakwater.Instance { id:104, asset:4, pose:parent })?
+    let pcm = signal.clone()
+    let clip = e.audio.clip(move pcm)?
+    e.audio.start(0,701,clip,source(0.0),true)?
+}
+
+priv fn show(mut e: breakwater.Engine, opening:f32, tick:u32, alt:bool)
+        needs { breakwater.Device } fails { breakwater.Fault } {
+    // Frames 74 and 75 differ only by the mesh change, including on lit surfaces.
+    let light_tick = if tick == 74 { 75u32 } else { tick }
+    let pulse = 0.85+0.15*(light_tick.to_f32()*0.35).cos()
+    let point = target().plus(v(0.055,0.0,0.108))
+    let intensity = v(0.19,0.029,0.002).times(opening*pulse)
+    let light = v(-0.50,0.62,0.66)
+    let sun = v(5.84,4.49,3.065)
+    e.draw(breakwater.View { camera:camera(alt), sun_direction:light, sunlight:sun,
+                              point,intensity, exposure:0.78, shadow_extent:2.24, time_seconds:light_tick.to_f32()/30.0 })?
+}
+
+// The internal bulb stays on behind the opaque lid. A second light rakes the wall.
+// Lighting mode 1 uses ambient only, 2 disables local shadows and 3 enables them.
+priv fn night(mut e: breakwater.Engine, mode:u32, tick:u32, alt:bool)
+        needs { breakwater.Device } fails { breakwater.Fault } {
+    let parent=origin()
+    let shadow=if mode==3 { 1u32 } else { 0u32 }
+    if mode!=1 {
+        e.lights([
+            breakwater.Lamp { position:parent.point(v(0.366,1.115,-0.037)), intensity:v(0.31,0.078,0.009),
+                              radius:0.073, range:2.1, shadow },
+            breakwater.Lamp { position:parent.point(v(-0.82,2.38,0.71)), intensity:v(1.48,2.92,4.28),
+                              radius:0.18, range:3.55, shadow },
+            breakwater.Lamp { position:parent.point(v(1.91,0.61,0.64)), intensity:v(1.07,0.32,0.086),
+                              radius:0.11, range:2.6, shadow }
+        ])?
+    }
+    e.draw(breakwater.View { camera:camera(alt),sunlight:v(0.0,0.0,0.0),sky:v(0.052,0.094,0.155),
+                              fog:0.001,exposure:1.12,shadow_extent:2.24,time_seconds:tick.to_f32()/30.0 })?
+}

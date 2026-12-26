@@ -1,0 +1,47 @@
+namespace probe
+
+/// The caller owns simulation time and IDs. This first-run check has no window or speakers.
+priv fn check_panel(flags:u32) -> breakwater.Engine
+        needs { breakwater.Device, std.sys.Fs, std.sys.Stdio } fails { breakwater.Fault, std.sys.IoError } {
+    let e = breakwater.open(640,360,flags)?
+    errdefer breakwater.abandon(move e)
+    let glb = std.sys.Fs.read("panel.glb")?
+    let eye = breakwater.v3(0.366,1.115,2.5)
+    let view = breakwater.View { camera:breakwater.Camera { eye, target:breakwater.v3(0.366,1.115,0.0) } }
+    let driver = e.info()?
+    std.sys.Stdio.write_out("Device $driver\n")?
+    let groups = ["Frame.","Lid.","Cover.","Marker."]
+    for i in 0u64..4 {
+        e.glb(i+1,1,glb,groups[i])?
+        e.place(breakwater.Instance { id:i+101, asset:i+1 })?
+    }
+    let impulse: Vec<f32> = [0.25,0.0]
+    let clip = e.audio.clip(move impulse)?
+    e.audio.start(400,1,clip,breakwater.Emitter { position:eye },false)?
+    e.draw(view)?
+    let front = e.pick(320,180)?
+    assert front.instance == 102
+    e.capture("closed.png")?
+    e.detach(102)?
+    e.draw(view)?
+    assert e.pick(320,180)?.instance == 104 && e.audio.now() == 0
+    e.capture("detached.png")?
+    let samples = e.audio.mix(1600,breakwater.Listener { position:eye })?
+    assert samples.len() == 3200 && samples[800] > 0.17 && samples[800] == samples[801]
+    for i in 0..samples.len() {
+        if i != 800 && i != 801 { assert samples[i] == 0.0 }
+    }
+    std.sys.Fs.write("pulse.wav",breakwater.wave(samples)?)?
+    e.reset()?
+    assert e.count() == 0 && e.audio.now() == 0
+    e
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, breakwater.Fault } {
+    provide { breakwater.Device } {
+        let flags = if std.os.args().contains("--check") { breakwater.SOFTWARE_TEST } else { breakwater.REQUIRE_NVIDIA }
+        let e = check_panel(flags)?
+        breakwater.close(move e)?
+        std.sys.Stdio.write_out("PASS ABI 1  hit 102 -> 104  stereo pulse 400 of 1600  reset and close\n")?
+    }
+}

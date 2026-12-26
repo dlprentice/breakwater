@@ -1,0 +1,109 @@
+namespace viewer
+
+priv fn run(mut e: breakwater.Engine, width:u32, height:u32, second:bool, sequence:bool, sound:bool, lamps:u32)
+        needs { breakwater.Device, std.sys.Fs, std.sys.Stdio } fails { breakwater.Fault, std.sys.IoError } {
+    let driver = e.info()?
+    std.sys.Stdio.write_out("Device $driver\n")?
+    let panel = std.sys.Fs.read("panel.glb")?
+    let revision = std.sys.Fs.read("revision.glb")?
+    let stereo: Vec<f32> = []
+    let listener = breakwater.Listener { position:camera(false).eye, rotation:breakwater.yaw(0.286) }
+    let pivot = v(-0.514,1.126,0.173)
+    let signal = if sound { breakwater.mono_wave(std.sys.Fs.read("motor.wav")?)? } else { meter() }
+    attach(mut e,panel,signal)?
+    // Even a pending stop within the next mixed block must disappear on reset.
+    e.audio.stop(192030,701)?
+    let prior = e.status()?.now_ns
+    for tick in 0u32..121 {
+        if tick == 120 {
+            assert e.audio.now() == 192000 && e.audio.playing() == 1
+            e.reset()?
+            assert e.audio.playing() == 0 && e.audio.now() == 0 && e.count() == 0
+            attach(mut e,panel,signal)?
+            assert e.revision(2) == 1
+        }
+        let step = if tick < 30 || tick == 120 { 0.0 } else if tick < 60 { (tick-29).to_f32()/30.0 } else { 1.0 }
+        let amount = step*step*(3.0-2.0*step)
+        if tick == 74 {
+            let rejected = false
+            e.glb(2,2,revision,"=Absent.Part") catch {
+                breakwater.Fault { .. } => { rejected = true }
+            }
+            assert rejected && e.revision(2) == 1 && e.instance(102)?.asset == 2
+        }
+        if tick == 75 { e.glb(2,2,revision,"Lid.")? }
+        if tick == 90 { e.detach(102)? }
+        if tick < 90 || tick == 120 {
+            let pose = origin().hinged(pivot,breakwater.yaw(-1.8325957*amount))
+            e.place(breakwater.Instance { id:102, asset:2, pose, wear:0.31 })?
+        }
+        let stamp = e.audio.now()
+        if tick < 120 {
+            e.audio.adjust(stamp,701,source(amount))?
+            let frames = e.clock.next()
+            assert frames == 1600
+            let block = e.audio.mix(frames,listener)?
+            stereo.append_move(move block)
+        } else {
+            let block = e.audio.mix(e.clock.next(),listener)?
+            for i in 0..block.len() { assert stereo[i] == block[i] }
+        }
+        let key = tick == 0 || tick == 44 || tick == 59 || tick == 74 || tick == 75 || tick == 90 || tick == 120
+        if sequence || key {
+            let before = e.audio.now()
+            if second {
+                if lamps>0 { night(mut e,lamps,tick,true)? } else { show(mut e,amount,tick,true)? }
+                if key { e.capture("second-$tick.png")? }
+            }
+            if lamps>0 { night(mut e,lamps,tick,false)? } else { show(mut e,amount,tick,false)? }
+            e.capture("panel-$tick.png")?
+            assert e.audio.now() == before
+            if key {
+                let hit = e.pick(width/2,height/2)?
+                let id = hit.instance
+                let count = e.count()
+                let rev = e.revision(2)
+                std.sys.Stdio.write_out("tick=$tick sample=$stamp instance=$id count=$count revision=$rev depth=${hit.depth}\n")?
+                if tick == 0 || tick == 120 { assert id == 102 }
+                if tick >= 59 && tick < 120 { assert id == 104 }
+                assert e.instance(103)?.asset == 3
+            }
+        }
+    }
+    assert e.status()?.now_ns >= prior && stereo.len() == 384000
+    std.sys.Fs.write("mix.wav",breakwater.wave(stereo)?)?
+}
+
+priv fn play(width:u32, height:u32, flags:u32, second:bool, sequence:bool, sound:bool, live:bool, lamps:u32) -> breakwater.Engine
+        needs { breakwater.Device, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, breakwater.Fault } {
+    let engine = breakwater.open(width,height,flags)?
+    errdefer breakwater.abandon(move engine)
+    if live {
+        interactive(mut engine,width,height,sound,(flags & breakwater.SOFTWARE_TEST) != 0)?
+    } else {
+        run(mut engine,width,height,second,sequence,sound,lamps)?
+    }
+    engine
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, breakwater.Fault } {
+    provide { breakwater.Device } {
+        let args = std.os.args()
+        let small = args.contains("--check")
+        let live = args.contains("--live")
+        let width: u32 = if small { 320 } else { 1920 }
+        let height: u32 = if small { 180 } else { 1080 }
+        let flags: u32 = if small { breakwater.SOFTWARE_TEST } else { breakwater.REQUIRE_NVIDIA }
+        if live { flags = flags | breakwater.WINDOW }
+        if args.contains("--quality") { flags = flags | breakwater.SUPERSAMPLE_2X }
+        if args.contains("--smooth") { flags = flags | breakwater.SMOOTH_EDGES }
+        if live && args.contains("--sound") { flags = flags | breakwater.AUDIO }
+        let lamps = if args.contains("--lamps") { 3u32 }
+                    else if args.contains("--unshadowed") { 2u32 }
+                    else if args.contains("--ambient") { 1u32 } else { 0u32 }
+        assert !live || lamps==0
+        let engine = play(width,height,flags,args.contains("--second"),args.contains("--sequence"),
+                          args.contains("--sound"),live,lamps)?
+        breakwater.close(move engine)?
+    }
+}

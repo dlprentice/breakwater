@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# From the engine root, supply a new output path and the pinned decoder directory.
+set -euo pipefail
+unset CDPATH
+out=${1:?expected a new output directory}
+codec=${2:?expected the directory prepared by tools/fetch-codec}
+export LC_ALL=C
+: "${CC:=gcc}" "${CXX:=g++}"
+(
+    cd "$codec"
+    sha256sum --check <<'HASHES'
+e378a21c084bf1f288bb799de827bb26906efb024255f1ecf1705ea13f11c6ec  cgltf.h
+f619925f80ef862497aaf8e8155ef218fa6a2190055129523ca3df9119a9ba95  LICENSE
+HASHES
+)
+mkdir -p "$(dirname "$out")"
+mkdir "$out"
+sha256sum native/*.{cpp,c,h,hpp} shaders/* tools/embed.py tools/build-device > "$out/inputs.sha256"
+python3 tools/embed.py shaders "$out/shaders.h"
+read -r -a flags <<<"$(pkg-config --cflags epoxy sdl2 libpng json-c)"
+read -r -a libs <<<"$(pkg-config --libs epoxy sdl2 libpng json-c)"
+opts=(-std=c++20 -O2 -ffp-contract=off -fPIC -Wall -Wextra -Werror -Inative -I"$codec" -I"$out" "${flags[@]}")
+for src in native/*.c; do
+    # cgltf uses __FILE__ in assertions. Keep machine paths out of distributed archives.
+    "$CC" -O2 -std=c11 -fPIC -I"$codec" -fmacro-prefix-map="$codec"=cgltf "${flags[@]}" -c "$src" -o "$out/${src##*/}.o"
+done
+for src in native/*.cpp; do
+    "$CXX" "${opts[@]}" -c "$src" -o "$out/${src##*/}.o"
+done
+ar rcsD "$out/libbreakwater.a" "$out"/*.o
+for test in platform device lamps; do
+    "$CXX" "${opts[@]}" "tests/$test.cpp" "$out/libbreakwater.a" "${libs[@]}" -o "$out/$test"
+done
+cp "$codec/LICENSE" "$out/cgltf.txt"
+cp "${GLM_COPYRIGHT:-/usr/share/doc/libglm-dev/copyright}" "$out/glm.txt"
+(cd "$out" && sha256sum libbreakwater.a | tee archive.sha256)
+sha256sum -c --quiet "$out/inputs.sha256"

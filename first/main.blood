@@ -1,0 +1,57 @@
+namespace first
+
+// Both sails use the same mesh. Positive Z is closer to the camera.
+priv fn sail(x:f32, y:f32) -> breakwater.Vertex {
+    breakwater.Vertex { position:breakwater.v3(x,y,0.0), normal:breakwater.v3(0.0,0.0,1.0) }
+}
+
+priv fn scene(flags:u32) -> breakwater.Engine
+        needs { breakwater.Device, std.sys.Fs, std.sys.Stdio } fails { breakwater.Fault, std.sys.IoError } {
+    let e = breakwater.open(640,360,flags)?
+    errdefer breakwater.abandon(move e)
+    let driver = e.info()?
+    std.sys.Stdio.write_out("Device $driver\n")?
+    let eye = breakwater.v3(0.0,0.0,2.7)
+    let view = breakwater.View { camera:breakwater.Camera { eye, target:breakwater.v3(0.0,0.0,0.0) } }
+    let face = breakwater.Surface {}
+    let triangle: Vec<u32> = [0,1,2]
+    let sheet = [sail(-0.82,-0.34),sail(0.58,-0.34),sail(0.16,0.98)]
+    e.mesh(1,1,sheet,triangle,face)?
+    e.place(breakwater.Instance { id:104, asset:1, tint:breakwater.v3(0.015,0.44,0.54),
+        pose:breakwater.Pose { position:breakwater.v3(-0.25,0.0,0.0) } })?
+    e.place(breakwater.Instance { id:102, asset:1, tint:breakwater.v3(0.96,0.19,0.026),
+        pose:breakwater.Pose { position:breakwater.v3(0.28,0.0,0.2), scale:0.8 } })?
+    let hull = [sail(-1.12,-0.4),sail(-0.72,-0.72),sail(0.64,-0.72),sail(1.14,-0.4)]
+    let faces: Vec<u32> = [0,1,2,2,3,0]
+    e.mesh(2,1,hull,faces,face)?
+    e.place(breakwater.Instance { id:105, asset:2, tint:breakwater.v3(0.022,0.048,0.098) })?
+
+    let impulse: Vec<f32> = [0.25,0.0]
+    let clip = e.audio.clip(move impulse)?
+    e.audio.start(400,1,clip,breakwater.Emitter { position:eye },false)?
+    e.draw(view)?
+    assert e.pick(320,180)?.instance == 102
+    e.capture("sails.png")?
+    e.detach(102)?
+    e.draw(view)?
+    assert e.pick(320,180)?.instance == 104 && e.audio.now() == 0
+    e.capture("one.png")?
+    let samples = e.audio.mix(e.clock.next(),breakwater.Listener { position:eye })?
+    assert samples.len() == 3200 && samples[800] > 0.17 && samples[800] == samples[801]
+    for i in 0..samples.len() {
+        if i != 800 && i != 801 { assert samples[i] == 0.0 }
+    }
+    std.sys.Fs.write("pulse.wav",breakwater.wave(samples)?)?
+    e.reset()?
+    assert e.count() == 0 && e.audio.now() == 0
+    e
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, breakwater.Fault } {
+    provide { breakwater.Device } {
+        let flags = if std.os.args().contains("--check") { breakwater.SOFTWARE_TEST } else { breakwater.REQUIRE_NVIDIA }
+        let e = scene(flags)?
+        breakwater.close(move e)?
+        std.sys.Stdio.write_out("PASS ABI 1  hit 102 -> 104  stereo pulse 400 of 1600  reset and close\n")?
+    }
+}
