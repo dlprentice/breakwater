@@ -1,0 +1,60 @@
+namespace chart
+
+// Four UV quadrants, then a quarter-turn about a point offset from the first centre.
+priv fn draw(flags:u32) -> breakwater.Engine
+        needs { breakwater.Device, std.sys.Fs, std.sys.Stdio } fails { breakwater.Fault, std.sys.IoError } {
+    let e = breakwater.open(800,200,flags)?
+    errdefer breakwater.abandon(move e)
+    let device = e.info()?
+    std.sys.Stdio.write_out("Device $device\n")?
+    let camera = breakwater.Camera { eye:breakwater.v3(0.0,0.0,1.0), target:breakwater.v3(0.0,0.0,0.0),
+        vertical_fov:0.92729522, near:0.02, far:100.0 }
+    let view = breakwater.View { camera, style:16 }
+    let names = ["original","control"]
+    for k in 0u64..2 {
+        let name = names[k]
+        let glb = std.sys.Fs.read("$name.glb")?
+        for i in 0u64..4 {
+            e.glb(i+1,k+1,glb,"=Patch$i")?
+            e.place(breakwater.Instance { id:i+101,asset:i+1 })?
+        }
+        e.draw(view)?
+        for i in 0u32..4 { assert e.pick(100+200*i,100)?.instance==i.to_u64()+101 }
+        e.capture("$name.png")?
+    }
+    let data = std.sys.Fs.read("control.glb")?
+    let rejected = false
+    e.glb(1,3,data,"=Absent") catch {
+        breakwater.Fault { .. } => { rejected = true }
+    }
+    assert rejected && e.revision(1)==2 && e.instance(101)?.asset==1
+    e.draw(view)?
+    assert e.pick(100,100)?.instance==101
+    e.capture("retained.png")?
+    e.glb(1,3,data,"=Patch0")?
+    assert e.revision(1)==3
+    let pivot = breakwater.v3(-1.57,0.02,0.0)
+    let q = breakwater.Rotation { z:0.70710678,w:0.70710678 }
+    let pose = breakwater.Pose {}.hinged(pivot,q)
+    e.place(breakwater.Instance { id:101,asset:1,pose })?
+    e.draw(view)?
+    // Centre moves from (100,100) to (90,82). Test both sides of the shifted box.
+    assert e.pick(9,80)?.instance==0 && e.pick(10,80)?.instance==101
+    assert e.pick(169,80)?.instance==101 && e.pick(170,80)?.instance==0
+    assert e.pick(90,1)?.instance==0 && e.pick(90,2)?.instance==101
+    assert e.pick(90,161)?.instance==101 && e.pick(90,162)?.instance==0
+    assert e.pick(300,100)?.instance==102
+    e.capture("turn.png")?
+    e.reset()?
+    assert e.count()==0 && e.audio.now()==0
+    e
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, breakwater.Fault } {
+    provide { breakwater.Device } {
+        let flags=if std.os.args().contains("--check") { breakwater.SOFTWARE_TEST } else { breakwater.REQUIRE_NVIDIA }
+        let e=draw(flags)?
+        breakwater.close(move e)?
+        std.sys.Stdio.write_out("PASS chart picks, rejected replacement, retry, reset and close\n")?
+    }
+}

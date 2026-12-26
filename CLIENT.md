@@ -1,10 +1,10 @@
 # Build a game against Breakwater
 
-Use the [source build](README.md#from-source-to-two-pictures) to create an SDK. Its `breakwater` directory contains the API and the matching `lib/libbreakwater.a` with embedded shaders. Keep both together. The package version in `package.blood` is 0.1.0. Pin the full preview identifier from `VERSION`, a source revision and the SDK checksums to distinguish builds of ABI 1.
+Use the [development setup](README.md#set-up-a-development-workspace) or [source build](README.md#from-source-to-two-pictures) to create an SDK. Its `breakwater` directory contains the API and the matching `lib/libbreakwater.a` with embedded shaders. Keep both together. The package version in `package.blood` is 0.1.0. Pin the full preview identifier from `VERSION`, a source revision and the SDK checksums to distinguish builds of ABI 1.
 
 ## An independent workspace
 
-In the shell from the build instructions, run the following to build the two-sail scene outside the SDK. All inputs come from that SDK. The game workspace needs the Blood 0.0.23 compiler on PATH, Clang and linkable libepoxy, SDL2, libpng16, json-c, libstdc++ and libm. Install the development packages to get the library names the linker looks up.
+In the shell from the build instructions, run the following to build the two-sail scene outside the SDK. All inputs come from that SDK. The game workspace needs the Blood 0.0.23 compiler on PATH, Clang and linkable libepoxy, SDL2, libpng16, json-c, libstdc++ and libm. The setup supplies the link paths. In a new Bash shell run `source /absolute/path/to/bw3/env.sh` and `work="$BREAKWATER_ROOT"` first. With the engine-only route, install the development packages for those names.
 
 ```sh
 set -eu
@@ -52,6 +52,10 @@ Start `harbor/main.blood` with `namespace harbor`. Adapt [first/main.blood](firs
 
 ## Content limits
 
-Use opaque metallic-roughness triangles, normals, UV0 and embedded PNGs. The importer accepts signed tangents and linear vertex colour. The base map in linear light multiplies the base factor and vertex colour once each. The Baku dev-117 preview can lose the base factor on reload of textured geometry. A white factor with the intended tint in vertex colour works for that preview. Keep valid factor-only colours for solids. Avoid duplicating a tint in two channels.
+Use opaque metallic-roughness triangles, normals, UV0 and embedded PNGs. The importer accepts signed tangents and linear vertex colour. The base map in linear light multiplies the base factor and vertex colour once each. Inspect the authored file and the player separately.
+
+- The pinned Baku dev-117 `albedo_map` exported a white base factor even when the script supplied a coloured one. Setting `set_base_color` afterwards failed because the socket was already linked. Independently, a Baku camera reload can lose the appearance of a valid textured factor that is present on disk.
+- For new textured parts in that authoring path, use a white factor and apply linear tint once through `COLOR_0`. A solid part can keep its factor without a texture. For a correctly assembled GLB keep the existing factor, map and any genuine vertex variation. Applying the same tint twice darkens it twice.
+- The [chart test](tests/chart.py) checks the embedded PNG, all four UV corners, linear vertex colours and material binding. It preserves the source file, writes a separate GLB with an explicit factor and [checks the rendered result](tests/chart.cpp). In `control.png` the first two panels should match. The third shows the doubled tint. The last shows the unmodified texture. An invalid replacement must leave `retained.png` identical to `control.png`. The caller retries the same revision with a valid selector. In `turn.png` only the first panel rotates around its local pivot.
 
 The sun vector points towards the sun. Up to sixteen local lights can be supplied with `e.lights`, four with shadows. The engine does not animate nodes or infer collision, acoustic occlusion, transparency or game state. Record those decisions and the local pivot in the caller.

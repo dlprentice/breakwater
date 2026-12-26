@@ -6,6 +6,25 @@ Breakwater is a small 3D game engine for native [Blood](https://github.com/anoma
 
 [Build your own caller](CLIENT.md) · [First scene](first/main.blood) · [Record and replay](tools/director/README.md) · [Public API](breakwater/engine.blood)
 
+## Set up a development workspace
+
+For a complete development environment, including [Baku dev-117](https://github.com/anomalyco/baku/tree/712cdaf399f969a4a1236fa31b5181d15f86d53c), start in the source root with Bash. Use an empty location **outside** the checkout. The script creates the final directory. Use a short absolute path with an existing parent. Do not use spaces or a colon. Keep different installations separate. Use at most 62 characters for the resolved path. Allow 3–5 GiB for the workspace, including temporary downloads.
+
+```sh
+work="$HOME/bw3"
+tools/setup "$work" --debian
+tools/setup "$work" --check
+source "$work/env.sh"
+```
+
+- **Debian 13 x86-64** with Mesa can use the command above without root. Start with Bash, GNU coreutils, curl, CA certificates, GNU tar, gzip, zstd, GCC/G++, binutils, pkg-config, Python 3.11+ with lzma, sqv, the Debian archive keyring and dpkg-deb. The base image needs working EGL and desktop GL 4.5 llvmpipe, SDL2, libepoxy, libpng16, json-c, libstdc++, libz3.so.4 (the libz3-4 package for LLVM 18) and the ordinary C++ build toolchain. This is an overlay for development files on that base image. It does not install a graphics driver.
+- **Preinstalled development libraries** on Ubuntu 24.04 use `tools/setup "$work"`. The packages in the next section plus zstd supply the dependencies. **NVIDIA** uses `tools/setup "$work" --nvidia` on a system with working NVIDIA EGL. Choose the mode at installation. The recheck uses the same device.
+- `--debian` authenticates the Debian main package index using the system archive keyring, checks package hashes and unpacks selected development files and Clang 18 under `$work/pkgs`. The exact versions and hashes are recorded in `$work/debs/versions.json`. The links under `$work/links` resolve to installed versioned libraries. System packages and shell profiles stay untouched. Blood, Baku and cgltf use fixed checksums. The system packages and the current signed Debian index can change between installations.
+- Setup verifies the Blood and Baku downloads and the paired Baku bindings. It runs [tools/try](tools/try), then generates a [colour chart](tests/paint.blood), verifies the GLB contents, builds a separate caller and checks the actual pixels, picks and rotation about an offset pivot. A completed run prints `PASS Breakwater setup` and the directory containing `original.png`, `control.png` and `turn.png`. See [working with textures](CLIENT.md#content-limits).
+- `--check` runs offline against the same build and test sources. It compares `SOURCE.sha256` and the installed file and link inventories, checks the SDK and builds a fresh chart client. A failed replacement must preserve the full image and allow retrying the same revision. This recheck uses the existing native library. It checks that the runtime links resolve, without pinning the system libraries or driver. A missing dependency, moved prefix or changed installation needs investigation. Use a fresh prefix for another build. `env.sh` sets compiler, tool, library, temporary and cache paths for the current shell. Use a clean shell per project. Activation replaces inherited Blood and Baku settings except the GPU choice. `BREAKWATER_SDK` points to the ready package.
+
+For an engine-only build, use the shorter route below. For a game, continue with the [independent caller](CLIENT.md).
+
 ## From source to two pictures
 
 Use Bash from the source root. The reference build uses Ubuntu 24.04, GCC 13, Clang 18 and Blood 0.0.23. Install these distribution packages or their equivalents first.

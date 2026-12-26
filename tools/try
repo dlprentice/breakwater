@@ -3,7 +3,8 @@
 set -euo pipefail
 unset CDPATH DISPLAY WAYLAND_DISPLAY
 export LC_ALL=C
-cd "$(dirname "$0")/.."
+script=$(realpath -e -- "${BASH_SOURCE[0]}")
+cd -P -- "$(dirname -- "$script")/.."
 mode=${1:?usage: tools/try software|nvidia NEW_DIR [CODEC_DIR]}
 case "$mode" in
     software) export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless; args=(--check) ;;

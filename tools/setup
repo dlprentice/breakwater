@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# Build and verify an isolated user-space toolchain. No changes to the checkout or system.
+set -euo pipefail
+unset CDPATH DISPLAY WAYLAND_DISPLAY
+umask 077
+usage="tools/setup NEW_PREFIX [--debian] [--nvidia]  or  tools/setup PREFIX --check"
+prefix=$(realpath -m "${1:?$usage}")
+shift
+script=$(realpath -e -- "${BASH_SOURCE[0]}")
+cd -P -- "$(dirname -- "$script")/.."
+debian=0
+hardware=software
+check=0
+for flag in "$@"; do
+    case "$flag" in
+        --debian) debian=1 ;;
+        --nvidia) hardware=nvidia ;;
+        --check) check=1 ;;
+        *) echo "$usage" >&2; exit 2 ;;
+    esac
+done
+if [[ "$prefix/" = "$PWD/"* || "$prefix" =~ [[:space:]:] || ${#prefix} -gt 62 ]]; then
+    echo "Choose a short path outside the source tree, max 62 characters without whitespace or colon." >&2
+    exit 2
+fi
+if [[ -n ${BREAKWATER_ROOT:-} && "$prefix" != "$BREAKWATER_ROOT" ]]; then
+    echo "Use a clean shell for each Breakwater installation." >&2
+    exit 2
+fi
+# Hash the files consumed by the build and chart, independent of checkout path.
+inputs() (
+    export LC_ALL=C
+    sha256sum LICENSE VERSION workspace.blood notices/* \
+        {first,viewer,probe,breakwater}/*.blood native/*.{c,h,cpp,hpp} shaders/* \
+        tests/*.{py,cpp,blood} tools/{setup,try,fetch-blood,fetch-baku,fetch-codec,build-device,check-device,embed.py,debian-prefix.py}
+)
+same_source() {
+    inputs | cmp - "$prefix/SOURCE.sha256" || {
+        echo "build or test source differs from the installation" >&2
+        exit 1
+    }
+}
+# Compare file contents and symlink destinations, including the user-space compiler.
+inventory() (
+    cd "$prefix" || exit 1
+    files=(compiler baku env.sh mode out/sdk SOURCE.sha256)
+    if [[ -d pkgs ]]; then
+        files+=(pkgs links debs/versions.json)
+        for name in libSDL2.so libepoxy.so libpng16.so libjson-c.so libstdc++.so; do
+            [[ -L links/$name && -f links/$name ]] || { echo "missing runtime link $name" >&2; exit 1; }
+        done
+    fi
+    if [[ $1 = files ]]; then
+        find "${files[@]}" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+    else
+        find "${files[@]}" -type l -printf '%p -> %l\0' | LC_ALL=C sort -z
+    fi
+)
+verify() {
+    if ! inventory links | cmp - "$prefix/INSTALL.links" || ! inventory files | cmp - "$prefix/INSTALL.sha256"; then
+        echo "installed files or library links have changed" >&2
+        exit 1
+    fi
+}
+for var in ${!BAKU_@} ${!BA_@} ${!BLOOD_@}; do unset "$var"; done
+unset BA BLOOD BREAKWATER_INCLUDE GLM_COPYRIGHT PKG_CONFIG_SYSROOT_DIR PKG_CONFIG_LIBDIR
+unset CPATH CPLUS_INCLUDE_PATH C_INCLUDE_PATH PKG_CONFIG_PATH PKG_CONFIG_SYSTEM_LIBRARY_PATH LIBRARY_PATH
+export CC=gcc CXX=g++
+if ((check)); then
+    (( $# == 1 )) || { echo "$usage" >&2; exit 2; }
+    same_source
+    verify
+    read -r hardware < "$prefix/mode"
+    [[ "$hardware" = software || "$hardware" = nvidia ]]
+else
+    for command in curl tar zstd gcc g++ ar pkg-config python3; do
+        command -v "$command" >/dev/null || { echo "missing $command" >&2; exit 1; }
+    done
+    if ((debian)); then
+        for command in sqv dpkg-deb; do
+            command -v "$command" >/dev/null || { echo "missing $command" >&2; exit 1; }
+        done
+        python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,11) else "need Python 3.11+")'
+    fi
+    mkdir "$prefix"
+    mkdir "$prefix"/{state,tmp}
+    inputs > "$prefix/SOURCE.sha256"
+    if ((debian)); then
+        python3 tools/debian-prefix.py "$prefix"
+    else
+        command -v clang-18 > /dev/null || { echo "need clang-18 or Debian 13 --debian" >&2; exit 1; }
+        pkg-config --exists --print-errors epoxy sdl2 libpng json-c
+    fi
+    tools/fetch-blood "$prefix/compiler"
+    tools/fetch-baku "$prefix/baku"
+    # Use absolute tools and the same environment for SDK and caller links.
+    printf '%s\n' "$hardware" > "$prefix/mode"
+    {
+        printf 'if [[ -n ${BREAKWATER_ROOT:-} && $BREAKWATER_ROOT != %q ]]; then echo "Open a fresh shell per installation" >&2; return 1; fi\n' "$prefix"
+        printf 'export BREAKWATER_ROOT=%q\n' "$prefix"
+        cat <<'ENV'
+for _bw_var in ${!BAKU_@} ${!BA_@} ${!BLOOD_@}; do
+    if [[ $_bw_var != BAKU_GPU ]]; then unset "$_bw_var"; fi
+done
+unset _bw_var BA
+export BLOOD_CC=clang-18 BLOOD_CACHE_DIR="$BREAKWATER_ROOT/state/blood"
+export BLOOD="$BREAKWATER_ROOT/compiler/blood" BA_BLOOD_BIN="$BREAKWATER_ROOT/compiler/blood"
+export BAKU_RUNTIME_DIR="$BREAKWATER_ROOT/state/ba" BAKU_NO_UPDATE=1
+export BREAKWATER_SDK="$BREAKWATER_ROOT/out/sdk"
+export TMPDIR="$BREAKWATER_ROOT/tmp"
+export PATH="$BREAKWATER_ROOT/compiler:$BREAKWATER_ROOT/baku/bin:/usr/bin:/bin:$PATH"
+ENV
+        if ((debian)); then
+            cat <<'ENV'
+_bw_deps="$BREAKWATER_ROOT/pkgs/usr"
+_bw_lib="$_bw_deps/lib/x86_64-linux-gnu"
+export PATH="$_bw_deps/bin:$PATH"
+export LD_LIBRARY_PATH="$_bw_lib:$_bw_deps/lib/llvm-18/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export BREAKWATER_INCLUDE="$_bw_deps/include"
+export CPATH="$BREAKWATER_INCLUDE:$BREAKWATER_INCLUDE/x86_64-linux-gnu:$BREAKWATER_INCLUDE/SDL2:$BREAKWATER_INCLUDE/libpng16"
+export PKG_CONFIG_PATH="$_bw_lib/pkgconfig:$_bw_deps/share/pkgconfig"
+export PKG_CONFIG_SYSTEM_LIBRARY_PATH="$_bw_lib:/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/usr/lib:/lib"
+export LIBRARY_PATH="$BREAKWATER_ROOT/links"
+export GLM_COPYRIGHT="$_bw_deps/share/doc/libglm-dev/copyright"
+unset _bw_deps _bw_lib
+ENV
+        fi
+    } > "$prefix/env.sh"
+fi
+# shellcheck disable=SC1091
+source "$prefix/env.sh"
+[[ "$prefix" = "$BREAKWATER_ROOT" ]] || { echo "workspace moved" >&2; exit 1; }
+export HOME="$prefix/state" XDG_CACHE_HOME="$prefix/state/cache" XDG_CONFIG_HOME="$prefix/state/config"
+export XDG_DATA_HOME="$prefix/state/data" XDG_STATE_HOME="$prefix/state/state" BAKU_GPU=0
+mkdir -p "$BLOOD_CACHE_DIR" "$BAKU_RUNTIME_DIR" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+[[ $(command -v blood) = "$BLOOD" && $(command -v ba) = "$prefix/baku/bin/ba" ]] || exit 1
+if [[ -d "$prefix/pkgs" ]]; then
+    [[ $(command -v clang-18) = "$prefix/pkgs/usr/bin/clang-18" ]] || exit 1
+fi
+"$BLOOD" --version
+ba --version
+"$BLOOD_CC" --version
+pkg-config --cflags --libs epoxy sdl2 libpng json-c
+if (( !check )); then
+    tools/try "$hardware" "$prefix/out"
+fi
+(cd "$BREAKWATER_SDK" && sha256sum --check --quiet SHA256SUMS)
+proof=$(mktemp -d "$prefix/check.XXXXXXXX")
+case "$hardware" in
+    software) export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless; args=(--check) ;;
+    nvidia) unset LIBGL_ALWAYS_SOFTWARE; args=() ;;
+esac
+(
+    src="$PWD"
+    work="$proof"
+    mkdir -p "$work/chart"/{run,caller/chart}
+    cp -r "$BREAKWATER_SDK/breakwater" "$work/chart/caller/"
+    cp tests/chart.blood "$work/chart/caller/chart/main.blood"
+    sed 's/first/chart/g' first/package.blood > "$work/chart/caller/chart/package.blood"
+    printf '%s\n' 'Workspace { members: ["breakwater","chart"] }' > "$work/chart/caller/workspace.blood"
+    g++ -std=c++20 -O2 -Wall -Wextra -Werror tests/chart.cpp $(pkg-config --cflags --libs libpng) -o "$work/chart/run/pixels"
+    (cd "$work/chart/caller" && blood build chart.main --release -o "$work/chart/run/paint")
+    cd "$work/chart/run"
+    python3 -B "$src/tests/chart.py"
+    ./paint "${args[@]}"
+    cmp control.png retained.png
+    ./pixels
+    sha256sum original.glb control.glb original.png control.png retained.png turn.png
+)
+if (( !check )); then
+    inventory links > "$prefix/INSTALL.links"
+    inventory files > "$prefix/INSTALL.sha256"
+fi
+same_source
+verify
+printf 'PASS Breakwater setup · %s\nEvidence %s\nActivate in Bash with source %q\n' "$hardware" "$proof/chart/run" "$prefix/env.sh"

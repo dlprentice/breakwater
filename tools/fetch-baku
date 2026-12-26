@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Linux x86-64. The dev-117 host archive contains the matching bindings and worker.
+set -euo pipefail
+unset CDPATH
+dest=${1:?usage: tools/fetch-baku NEW_DIR}
+sum=77f44025fa1699d839020195b0f6ff7c2d1cbf8630be92cf9ec17cf895dd1ee3
+mkdir "$dest"
+cd "$dest"
+curl --proto '=https' --proto-redir '=https' --retry 2 -fsSL \
+    "https://anoma.ly/release/baku/files/$sum/baku-0.0.0-dev-117-linux-x64.tar.zst" -o baku.tar.zst
+echo "$sum  baku.tar.zst" | sha256sum --check
+tar --no-same-owner --zstd -xf baku.tar.zst --strip-components=1
+sha256sum --check <<'SUMS'
+6f97f8186579143d944aab896a33609642d0aa2914b64a6092adb67d66c6027d  bin/ba
+d2627142617cb0e1945b44f4fa8e782ca1a7ceec23d800a195ef9768c2cfeb47  bin/ba-daemon
+8a1cadc5196848641744836cc064f8901391054aa0ed7843118def040483c18f  lib/libba_ffi.so
+c67672b5d4c1d469cc11c0bec1199a66d3c2c614eb8ec0cec2a825a994faa74a  bindings/blood/baku.blood
+SUMS
+find bindings/blood -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | \
+    grep -F -x 'd6568ce357fb84b19fcafd11267f29c5cd61684d41431785cd39cdab5b39423a  -'

@@ -17,9 +17,18 @@ mkdir -p "$(dirname "$out")"
 mkdir "$out"
 sha256sum native/*.{cpp,c,h,hpp} shaders/* tools/embed.py tools/build-device > "$out/inputs.sha256"
 python3 tools/embed.py shaders "$out/shaders.h"
-read -r -a flags <<<"$(pkg-config --cflags epoxy sdl2 libpng json-c)"
-read -r -a libs <<<"$(pkg-config --libs epoxy sdl2 libpng json-c)"
+includes=$(pkg-config --cflags epoxy sdl2 libpng json-c)
+libraries=$(pkg-config --libs epoxy sdl2 libpng json-c)
+read -r -a flags <<<"$includes"
+read -r -a libs <<<"$libraries"
+if [[ -n ${BREAKWATER_INCLUDE:-} ]]; then
+    h=$BREAKWATER_INCLUDE
+    flags=("-I$h" "-I$h/x86_64-linux-gnu" "-I$h/SDL2" "-I$h/libpng16" "${flags[@]}")
+fi
 opts=(-std=c++20 -O2 -ffp-contract=off -fPIC -Wall -Wextra -Werror -Inative -I"$codec" -I"$out" "${flags[@]}")
+if [[ -n ${BREAKWATER_INCLUDE:-} ]]; then
+    opts+=("-fmacro-prefix-map=$BREAKWATER_INCLUDE=/usr/include")
+fi
 for src in native/*.c; do
     # cgltf uses __FILE__ in assertions. Keep machine paths out of distributed archives.
     "$CC" -O2 -std=c11 -fPIC -I"$codec" -fmacro-prefix-map="$codec"=cgltf "${flags[@]}" -c "$src" -o "$out/${src##*/}.o"
