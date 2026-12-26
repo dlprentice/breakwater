@@ -1,0 +1,229 @@
+namespace viewer
+
+// In a disposable viewer workspace, compare registration plus replay to
+// replay from a sealed bank. No game files, real input or speakers needed.
+priv fn register(mut e:breakwater.Engine, panel:[u8], revision:[u8], pcm:Vec<f32>)
+        needs { breakwater.Device } fails { breakwater.Fault } {
+    e.glb(1,8,panel,"Frame.")?
+    e.glb(2,5,panel,"Lid.")?
+    e.glb(3,4,panel,"Cover.")?
+    e.glb(4,3,panel,"Marker.")?
+    e.glb(5,2,revision,"Lid.")?
+    let data=pcm.clone()
+    let pair:Vec<f32>=[0.22,-0.13,0.18,-0.08,0.20,-0.09,0.11,-0.03,
+                       -0.18,0.15,-0.19,0.03,-0.15,0.08]
+    assert e.audio.clip(move data)?==1
+    assert e.audio.stereo_clip(move pair)?==2
+}
+
+priv fn replay(mut e:breakwater.Engine, half_x:u32, half_y:u32) -> Vec<f32>
+        needs { breakwater.Device } fails { breakwater.Fault } {
+    assert e.count()==0 && e.audio.now()==0 && e.audio.playing()==0
+    assert e.revision(1)==8 && e.revision(2)==5 && e.revision(3)==4 && e.revision(4)==3
+    assert e.revision(5)==2 && e.revision(6)==0 && e.revision(7)==0
+    assert e.input.held.pad==0 && e.input.pressed.mouse==0 && e.input.dx==0.0
+    let parent=origin()
+    for asset in 1u64..5 {
+        e.place(breakwater.Instance { id:asset+100,asset,pose:parent })?
+    }
+    e.audio.start_stereo(0,702,2,0.8,true)?
+    e.audio.start(799,701,1,source(0.1),true)?
+    let listener=breakwater.Listener { position:camera(false).eye, rotation:breakwater.yaw(0.286) }
+    let n=e.clock.next()
+    assert n==800
+    let out=e.audio.mix(n,listener)?
+    show(mut e,0.0,0,false)?
+    let hit=e.pick(half_x,half_y)?
+    assert hit.instance==102 && hit.depth>0.0 && e.audio.now()==800
+    out
+}
+
+priv fn stale_writes(mut e:breakwater.Engine,panel:[u8])
+        needs { breakwater.Device } fails { breakwater.Fault } {
+    let count=0u32
+    e.rewind() catch { breakwater.Fault { .. } => { count+=1 } }
+    assert count==1
+    e.seal_assets()?
+    e.seal_assets() catch { breakwater.Fault { .. } => { count+=1 } }
+    e.glb(2,6,panel,"Lid.") catch { breakwater.Fault { .. } => { count+=1 } }
+    e.drop_asset(2) catch { breakwater.Fault { .. } => { count+=1 } }
+    assert count==4 && e.revision(2)==5
+}
+
+priv fn dirty(mut e:breakwater.Engine,panel:[u8]) needs { breakwater.Device } fails { breakwater.Fault } {
+    // All the following state must disappear even with two draws in flight.
+    e.glb(6,1,panel,"Marker.")?
+    e.glb(6,28,panel,"Lid.")?
+    e.glb(7,13,panel,"Cover.")?
+    e.drop_asset(7)?
+    e.place(breakwater.Instance { id:102,asset:5,pose:origin() })?
+    let transient:Vec<f32>=[-0.625,0.125]
+    assert e.audio.clip(move transient)?==3
+    e.audio.stop(805,702)?
+    e.audio.start(806,707,3,source(0.25),false)?
+    let block=e.audio.mix(e.clock.next(),breakwater.Listener { position:camera(false).eye })?
+    assert block.len()==1602 && e.audio.now()==1601
+    // A queued event beyond this pass and a leftover filter history.
+    e.audio.stop(1602,701)?
+    e.audio.start(1603,708,3,source(0.5),true)?
+    e.input.held.pad=4
+    e.input.pressed.mouse=1
+    e.input.dx=13.0
+    caret(mut e,80.0,45.0)?
+    night(mut e,3,1,true)?
+    night(mut e,3,1,false)?
+}
+
+priv fn recovery(mut e:breakwater.Engine,hw:u32,hh:u32,panel:[u8],revision:[u8],pcm:Vec<f32>)
+        needs { breakwater.Device } fails { breakwater.Fault } {
+    // A reused mixer with the same clip numbers must not fool rewind.
+    let old=std.mem.replace(mut e.audio,breakwater.mixer())
+    e.reset()?
+    e.glb(2,1,revision,"Lid.")?
+    let a:Vec<f32>=[-0.25]
+    let b:Vec<f32>=[0.25,-0.25]
+    assert e.audio.clip(move a)?==1
+    assert e.audio.stereo_clip(move b)?==2
+    e.seal_assets()?
+    e.place(breakwater.Instance { id:102,asset:2,pose:origin() })?
+    show(mut e,0.0,0,false)?
+    e.audio=move old
+    let invalid=0u32
+    e.rewind() catch { breakwater.Fault { .. } => { invalid+=1 } }
+    assert invalid==1 && e.pick(hw,hh)?.instance==102 && e.count()==1
+    e.reset()?
+    register(mut e,panel,revision,pcm)?
+    e.seal_assets()?
+    e.audio.reset()
+    e.rewind() catch { breakwater.Fault { .. } => { invalid+=1 } }
+    assert invalid==2 && e.revision(3)==4
+    e.reset()?
+    assert e.revision(3)==0 && e.count()==0
+    e.rewind() catch { breakwater.Fault { .. } => { invalid+=1 } }
+    assert invalid==3
+}
+
+priv fn check_rewind(mut e:breakwater.Engine,hw:u32,hh:u32,passes:u32)
+        needs { breakwater.Device,std.sys.Fs,std.sys.Stdio } fails { breakwater.Fault,std.sys.IoError } {
+    let panel=std.sys.Fs.read("panel.glb")?
+    let revision=std.sys.Fs.read("revision.glb")?
+    let pcm=meter()
+    let name=e.info()?
+    std.sys.Stdio.write_out("device $name\n")?
+    e.clock=breakwater.cadence(60000,1001)?
+    register(mut e,panel,revision,pcm)?
+    let expected=replay(mut e,hw,hh)?
+    e.capture("first.png")?
+    let listener=breakwater.Listener { position:camera(false).eye, rotation:breakwater.yaw(0.286) }
+    let tail=e.audio.mix(1000,listener)?
+    night(mut e,3,1,true)?
+    e.capture("night.png")?
+    for j in 0u32..passes {
+        // Alternate the order across pairs. Both routes finish at the same
+        // readback, after their first audible block and synchronizing pick.
+        let fast=j%4==1 || j%4==2
+        let start=e.status()?.now_ns
+        if fast {
+            e.rewind()?
+        } else {
+            e.reset()?
+            register(mut e,panel,revision,pcm)?
+            e.seal_assets()?
+        }
+        let loaded=e.status()?.now_ns
+        let block=replay(mut e,hw,hh)?
+        let drawn=e.status()?.now_ns
+        assert block.len()==expected.len()
+        for i in 0..block.len() { assert block[i]==expected[i] }
+        let extra=e.audio.mix(1000,listener)?
+        for i in 0..extra.len() { assert extra[i]==tail[i] }
+        std.sys.Stdio.write_out("pass $j fast $fast registration ${loaded-start} total ${drawn-start}\n")?
+        if j==2 || j==3 || j+1==passes {
+            e.capture("first-$j.png")?
+            night(mut e,3,1,true)?
+            e.capture("night-$j.png")?
+        }
+        e.input.pressed.mouse=1
+        caret(mut e,85.0,45.0)?
+        night(mut e,3,1,true)?
+        night(mut e,3,1,false)?
+    }
+    e.reset()?
+    register(mut e,panel,revision,pcm)?
+    stale_writes(mut e,panel)?
+    for j in 0u32..3 {
+        let block=replay(mut e,hw,hh)?
+        assert block.len()==expected.len()
+        for i in 0..block.len() { assert block[i]==expected[i] }
+        let tail2=e.audio.mix(1000,listener)?
+        for i in 0..tail2.len() { assert tail2[i]==tail[i] }
+        assert e.audio.playing()==2
+        e.rewind()?
+        let _=replay(mut e,hw,hh)?
+        dirty(mut e,panel)?
+        e.rewind()?
+        let rejected=0u32
+        let hit=e.pick(hw,hh) catch { breakwater.Fault { .. } => { rejected+=1; breakwater.Hit {} } }
+        e.capture("stale.png") catch { breakwater.Fault { .. } => { rejected+=1 } }
+        e.audio.start(0,705,3,source(0.5),true) catch { breakwater.Fault { .. } => { rejected+=1 } }
+        assert hit.instance==0 && rejected==3
+    }
+    recovery(mut e,hw,hh,panel,revision,pcm)?
+}
+
+priv fn foreign(hw:u32,hh:u32,flags:u32,move old:breakwater.Mixer) -> breakwater.Engine
+        needs { breakwater.Device,std.sys.Fs } fails { breakwater.Fault,std.sys.IoError } {
+    let e=breakwater.open(hw*2,hh*2,flags)?
+    errdefer breakwater.abandon(move e)
+    e.glb(2,1,std.sys.Fs.read("panel.glb")?,"Lid.")?
+    let a:Vec<f32>=[-0.5]
+    let b:Vec<f32>=[0.25]
+    assert e.audio.clip(move a)?==1
+    assert e.audio.clip(move b)?==2
+    e.seal_assets()?
+    e.place(breakwater.Instance { id:102,asset:2,pose:origin() })?
+    show(mut e,0.0,0,false)?
+    e.audio=move old
+    let invalid=false
+    e.rewind() catch { breakwater.Fault { .. } => { invalid=true } }
+    assert invalid && e.pick(hw,hh)?.instance==102 && e.count()==1
+    e
+}
+
+priv fn first_bank(flags:u32) -> breakwater.Engine needs { breakwater.Device } fails { breakwater.Fault } {
+    let e=breakwater.open(160,90,flags)?
+    errdefer breakwater.abandon(move e)
+    let a:Vec<f32>=[0.5]
+    let b:Vec<f32>=[-0.25]
+    assert e.audio.clip(move a)?==1
+    assert e.audio.clip(move b)?==2
+    e.seal_assets()?
+    e
+}
+
+priv fn exercise(hw:u32,hh:u32,flags:u32,n:u32) -> breakwater.Engine
+        needs { breakwater.Device,std.sys.Fs,std.sys.Stdio } fails { breakwater.Fault,std.sys.IoError } {
+    let e=breakwater.open(hw*2,hh*2,flags | breakwater.SMOOTH_EDGES)?
+    errdefer breakwater.abandon(move e)
+    check_rewind(mut e,hw,hh,n)?
+    e
+}
+
+pub fn main() needs { std.sys.Fs,std.sys.Stdio,std.sys.Env } fails { breakwater.Fault,std.sys.IoError } {
+    provide { breakwater.Device } {
+        let args=std.os.args()
+        let small=args.contains("--check")
+        let hw=if small { 160u32 } else { 960u32 }
+        let hh=if small { 90u32 } else { 540u32 }
+        let flags=if small { breakwater.SOFTWARE_TEST } else { breakwater.REQUIRE_NVIDIA }
+        let n=if args.contains("--long") { 42u32 } else { 6u32 }
+        let e=exercise(hw,hh,flags,n)?
+        breakwater.close(move e)?
+        let donor=first_bank(flags)?
+        let old=std.mem.replace(mut donor.audio,breakwater.mixer())
+        breakwater.close(move donor)?
+        let recipient=foreign(hw,hh,flags,move old)?
+        breakwater.close(move recipient)?
+        std.sys.Stdio.write_out("PASS immutable bank, epochs, stale captures, mutable replacements, PCM and clock\n")?
+    }
+}

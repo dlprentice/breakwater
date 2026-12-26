@@ -34,6 +34,9 @@ priv struct Receipt {
     x: u32
     y: u32
     hit: u64
+    hit_asset: u64
+    hit_revision: u64
+    hit_source: str
     material: u32
     depth: f32
     revision: u32
@@ -45,6 +48,8 @@ priv struct Profile {
     protocol: u32 = 1
     name: str = "panel"
     version: u32 = 1
+    // The picture contains an asset-local hit. The simulation state is still v1.
+    hit_schema: u32 = 2
     device: str
     inputs: Vec<str>
     width: u32 = 1920
@@ -80,10 +85,16 @@ priv fn picture(mut e:breakwater.Engine, req:Request, base:[u8], revision:[u8]) 
     let stamp=e.audio.now()
     show(mut e,amount,((req.tick/2)%1000000).to_u32(),req.camera==1)?
     let hit=e.pick(req.x,req.y)?
+    let hit_asset=if hit.instance==0 {0u64} else {e.instance(hit.instance)?.asset}
+    let hit_revision=if hit_asset==0 {0u64} else {e.revision(hit_asset)}
+    let hit_source=if hit_asset==0 {""}
+                   else if hit_asset==2 && hit_revision==2 {"revision.glb"}
+                   else {"panel.glb"}
     e.capture(req.file)?
     assert stamp==e.audio.now()
     std.json.encode(Receipt { serial:req.serial,tick:req.tick,sample:req.sample,camera:req.camera,x:req.x,y:req.y,
-                              hit:hit.instance,material:hit.material,depth:hit.depth,revision:e.revision(2).to_u32() })
+                              hit:hit.instance,hit_asset,hit_revision,hit_source,material:hit.material,
+                              depth:hit.depth,revision:e.revision(2).to_u32() })
 }
 
 priv fn serve() -> breakwater.Engine

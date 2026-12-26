@@ -37,7 +37,7 @@ for src in native/*.cpp; do
     "$CXX" "${opts[@]}" -c "$src" -o "$out/${src##*/}.o"
 done
 ar rcsD "$out/libbreakwater.a" "$out"/*.o
-for test in platform device lamps water filter; do
+for test in platform device lamps water filter sky particles; do
     "$CXX" "${opts[@]}" "tests/$test.cpp" "$out/libbreakwater.a" "${libs[@]}" -o "$out/$test"
 done
 cp "$codec/LICENSE" "$out/cgltf.txt"

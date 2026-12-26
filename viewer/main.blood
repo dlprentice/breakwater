@@ -1,9 +1,12 @@
 namespace viewer
 
-priv fn run(mut e: breakwater.Engine, width:u32, height:u32, second:bool, sequence:bool, sound:bool, lamps:u32)
+priv fn run(mut e: breakwater.Engine, width:u32, height:u32, second:bool, sequence:bool, sound:bool, lamps:u32, stream:bool)
         needs { breakwater.Device, std.sys.Fs, std.sys.Stdio } fails { breakwater.Fault, std.sys.IoError } {
     let driver = e.info()?
-    std.sys.Stdio.write_out("Device $driver\n")?
+    if stream { std.sys.Stdio.write_err_bytes("Device $driver\n")? }
+    else { std.sys.Stdio.write_out("Device $driver\n")? }
+    let bytes=if stream { width.to_u64()*height.to_u64()*4 } else { 0 }
+    let image:Vec<u8>=Vec.filled(bytes,0)
     let panel = std.sys.Fs.read("panel.glb")?
     let revision = std.sys.Fs.read("revision.glb")?
     let stereo: Vec<f32> = []
@@ -49,21 +52,32 @@ priv fn run(mut e: breakwater.Engine, width:u32, height:u32, second:bool, sequen
             for i in 0..block.len() { assert stereo[i] == block[i] }
         }
         let key = tick == 0 || tick == 44 || tick == 59 || tick == 74 || tick == 75 || tick == 90 || tick == 120
-        if sequence || key {
+        if sequence || stream || key {
             let before = e.audio.now()
             if second {
                 if lamps>0 { night(mut e,lamps,tick,true)? } else { show(mut e,amount,tick,true)? }
                 if key { e.capture("second-$tick.png")? }
             }
             if lamps>0 { night(mut e,lamps,tick,false)? } else { show(mut e,amount,tick,false)? }
-            e.capture("panel-$tick.png")?
+            if stream {
+                // 120 pictures at 30 Hz accompany the four-second mix.
+                // The last reset is a verification step outside the film.
+                if tick<120 {
+                    e.pixels(mut image)?
+                    std.sys.Stdio.write_out_no_sigpipe(image)?
+                }
+            } else {
+                e.capture("panel-$tick.png")?
+            }
             assert e.audio.now() == before
             if key {
                 let hit = e.pick(width/2,height/2)?
                 let id = hit.instance
                 let count = e.count()
                 let rev = e.revision(2)
-                std.sys.Stdio.write_out("tick=$tick sample=$stamp instance=$id count=$count revision=$rev depth=${hit.depth}\n")?
+                let row="tick=$tick sample=$stamp instance=$id count=$count revision=$rev depth=${hit.depth}\n"
+                if stream { std.sys.Stdio.write_err_bytes(row)? }
+                else { std.sys.Stdio.write_out(row)? }
                 if tick == 0 || tick == 120 { assert id == 102 }
                 if tick >= 59 && tick < 120 { assert id == 104 }
                 assert e.instance(103)?.asset == 3
@@ -74,14 +88,14 @@ priv fn run(mut e: breakwater.Engine, width:u32, height:u32, second:bool, sequen
     std.sys.Fs.write("mix.wav",breakwater.wave(stereo)?)?
 }
 
-priv fn play(width:u32, height:u32, flags:u32, second:bool, sequence:bool, sound:bool, live:bool, lamps:u32) -> breakwater.Engine
+priv fn play(width:u32, height:u32, flags:u32, second:bool, sequence:bool, sound:bool, live:bool, lamps:u32, stream:bool) -> breakwater.Engine
         needs { breakwater.Device, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, breakwater.Fault } {
     let engine = breakwater.open(width,height,flags)?
     errdefer breakwater.abandon(move engine)
     if live {
         interactive(mut engine,width,height,sound,(flags & breakwater.SOFTWARE_TEST) != 0)?
     } else {
-        run(mut engine,width,height,second,sequence,sound,lamps)?
+        run(mut engine,width,height,second,sequence,sound,lamps,stream)?
     }
     engine
 }
@@ -91,6 +105,12 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
         let args = std.os.args()
         let small = args.contains("--check")
         let live = args.contains("--live")
+        let stream = args.contains("--rgba")
+        if stream && (live || args.contains("--sequence") || args.contains("--second") || std.sys.Stdio.is_tty(1)) {
+            let help="--rgba needs a binary output stream and cannot combine with --live, --sequence or --second"
+            std.sys.Stdio.eprintln(help)
+            fail breakwater.Fault { code:7, operation:"rgba", id:0, message:help }
+        }
         let width: u32 = if small { 320 } else { 1920 }
         let height: u32 = if small { 180 } else { 1080 }
         let flags: u32 = if small { breakwater.SOFTWARE_TEST } else { breakwater.REQUIRE_NVIDIA }
@@ -103,7 +123,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
                     else if args.contains("--ambient") { 1u32 } else { 0u32 }
         assert !live || lamps==0
         let engine = play(width,height,flags,args.contains("--second"),args.contains("--sequence"),
-                          args.contains("--sound"),live,lamps)?
+                          args.contains("--sound"),live,lamps,stream)?
         breakwater.close(move engine)?
     }
 }

@@ -44,6 +44,24 @@ pub struct Surface {
     pub finish: u32 = 0
 }
 
+/// Camera-facing world ellipse. Sizes and soft intersections are in metres.
+/// Use scene-linear premultiplied colour. Alpha zero is an additive light.
+/// Positive rotation turns the long +X axis toward screen up in radians.
+/// Feather controls the soft rim. Optional shape noise uses the caller's phase.
+@repr(C) @derive(Copy)
+pub struct Particle {
+    pub position: V3
+    pub half_width: f32
+    pub half_height: f32
+    pub rotation: f32 = 0.0
+    pub color: V3
+    pub alpha: f32 = 1.0
+    pub softness: f32 = 0.0
+    pub feather: f32 = 1.0
+    pub turbulence: f32 = 0.0
+    pub phase: f32 = 0.0
+}
+
 /// Persistent point light. Radius controls near-field attenuation in metres.
 /// Intensity is linear RGB at one metre before the smooth range cutoff.
 @repr(C) @derive(Copy)
@@ -180,12 +198,51 @@ pub struct Water {
     pub foam: f32 = 0.0
 }
 
+/// One caller-timed ring on the water plane, centred at world X and Z.
+/// Radius, half-width and wavelength are metres. Phase is in radians.
+/// Slope and foam are strengths in [0,1]. A ring does not displace geometry.
+@repr(C) @derive(Copy)
+pub struct Ripple {
+    pub x: f32
+    pub z: f32
+    pub radius: f32
+    pub half_width: f32 = 0.32
+    pub wavelength: f32 = 0.21
+    pub slope: f32 = 0.12
+    pub phase: f32 = 0.0
+    pub foam: f32 = 0.0
+}
+
 /// One vertex of a strictly convex dry area. The current draw uses world X and Z.
 /// Corners in each group must be contiguous. Omit collinear and repeated closing points.
 @repr(C) @derive(Copy)
 pub struct WaterCorner {
     pub point: V3
     pub group: u32 = 0
+}
+
+/// World orientation and radiance multiplier for an uploaded panoramic sky.
+/// Positive yaw rotates the image about +Y. Set sun_disc to 0 for a baked sun.
+@repr(C) @derive(Copy)
+pub struct SkyView {
+    pub yaw: f32 = 0.0
+    pub energy: f32 = 1.0
+    /// Weight 0..1 of the procedural disc and its glint, independent of direct light.
+    pub sun_disc: f32 = 1.0
+    /// Linear radiance blend toward sky_next. Zero requires only sky_image.
+    pub blend: f32 = 0.0
+}
+
+/// Opt into a separate atmosphere for opaque surfaces. Lengths in metres.
+/// View.fog is the extinction per metre at and below base_height.
+@repr(C) @derive(Copy)
+pub struct Haze {
+    pub color: V3 = V3 { x:0.44, y:0.53, z:0.68 }
+    pub sun_glow: f32 = 0.0
+    pub start_distance: f32 = 0.0
+    pub base_height: f32 = 0.0
+    pub falloff: f32 = 0.025
+    pub enabled: u32 = 1
 }
 
 pub extern service Device {
@@ -195,17 +252,26 @@ pub extern service Device {
     fn info(device: u64, mut out: [u8]) -> u64 = "bw_info";
     fn close(device: u64) -> i32 = "bw_close";
     fn clear(device: u64) -> i32 = "bw_clear";
+    fn seal_assets(device: u64) -> i32 = "bw_seal_assets";
+    fn rewind(device: u64) -> i32 = "bw_rewind";
     fn glb(device: u64, id: u64, bytes: [u8], prefix: [u8]) -> i32 = "bw_glb";
     fn mesh(device: u64, id: u64, vertices: [Vertex], indices: [u32], surface: Surface) -> i32 = "bw_mesh";
     fn drop_asset(device: u64, id: u64) -> i32 = "bw_drop_asset";
     fn overlay(device: u64, vertices: [OverlayVertex], indices: [u32]) -> i32 = "bw_overlay";
+    fn ripples(device: u64, items: [Ripple]) -> i32 = "bw_ripples";
+    fn particles(device: u64, items: [Particle]) -> i32 = "bw_particles";
     fn lights(device: u64, lamps: [Lamp]) -> i32 = "bw_lights";
+    fn sky_image(device: u64, width:u32, height:u32, pixels:[V3]) -> i32 = "bw_sky_image";
+    fn sky_next(device: u64, width:u32, height:u32, pixels:[V3]) -> i32 = "bw_sky_next";
+    fn haze(device: u64, haze:Haze) -> i32 = "bw_haze";
+    fn sky_view(device: u64, view:SkyView) -> i32 = "bw_sky_view";
     fn status(device: u64, mut status: Status) -> i32 = "bw_status";
     fn draw(device: u64, camera: View, items: [Instance]) -> i32 = "bw_draw";
     fn draw_water(device: u64, camera: View, items: [Instance], water: Water) -> i32 = "bw_draw_water";
     fn draw_water_masked(device: u64, camera: View, items: [Instance], water: Water,
                          dry: [WaterCorner]) -> i32 = "bw_draw_water_masked";
     fn capture(device: u64, path: [u8]) -> i32 = "bw_capture";
+    fn pixels(device: u64, mut out: [u8]) -> i32 = "bw_pixels";
     fn pick(device: u64, x: u32, y: u32, mut hit: Hit) -> i32 = "bw_pick";
     fn poll(device: u64, mut state: Input) -> i32 = "bw_poll";
     fn wait(device: u64, timeout_ms:u32, mut state: Input) -> i32 = "bw_wait";

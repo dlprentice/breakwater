@@ -401,6 +401,237 @@ void openings(uint64_t d,bool quality) {
     check(bw_clear(d));
     load();
     require(masked({})==full && masked(one)==cut && hitEqual(pick(cx),beneath),"stale mask after reset");
+    // A caller-controlled water packet must move its shading, never
+    // its plane, and disappear exactly when cleared or rewound.
+    water.slope=0;
+    const int sampleX=cx+32;
+    const float units=6.f*std::tan(view.camera.vertical_fov*.5f)/height;
+    const float radius=units*32;
+    const auto flat=masked({});
+    const auto calm=pick(sampleX);
+    const auto outside=pick(cx+63);
+    const auto dry=box(radius,.16f,1);
+    const auto dryFlat=masked(dry);
+    const auto floor=pick(sampleX);
+    require(calm.instance==id && floor.instance==id+1,"bad ring control");
+    BwRipple ring{0,-5,radius,.23f,.32f,.26f,1.570796327f,0};
+    auto send=[&](BwRipple p) { check(bw_ripples(d,&p,1)); };
+    auto clear=[&] { check(bw_ripples(d,nullptr,0)); };
+    send(ring);
+    BwHit stale{};
+    require(bw_pick(d,sampleX,cy,&stale)!=0,"stale pick after ring edit");
+    auto first=masked({});
+    auto moving=pick(sampleX);
+    auto left=pick(cx-32);
+    require(first!=flat && moving.instance==id && moving.depth==calm.depth &&
+            moving.material==calm.material && moving.normal.x>.242f && moving.normal.x<.258f &&
+            left.normal.x<-.242f && std::abs(moving.normal.z)<.004f,"wrong ring tilt or plane");
+    require(hitEqual(outside,pick(cx+63)) && hitEqual(calm,pick(cx)),"wave outside its packet");
+    require(at(masked(dry),sampleX,cy)==at(dryFlat,sampleX,cy) && hitEqual(floor,pick(sampleX)),
+            "wet highlight entered the opening");
+    check(bw_draw(d,&view,items,2));
+    require(picture()==plain,"ring changed an ordinary view");
+    view.time_seconds=127.f;
+    require(masked({})==first,"clock advanced suspended ring");
+    view.time_seconds=0;
+    view.camera.eye.x=view.camera.target.x=units*16;
+    masked({});
+    auto tracked=pick(sampleX-16);
+    require(std::abs(tracked.normal.x-moving.normal.x)<.001f &&
+            std::abs(tracked.normal.z-moving.normal.z)<.005f,"ring followed the camera");
+    view.camera.eye.x=view.camera.target.x=0;
+    require(masked({})==first,"second view changed water contact");
+
+    auto flip=ring;
+    flip.phase=-ring.phase;
+    send(flip);
+    require(masked({})!=first && pick(sampleX).normal.x<-.242f,"ignored ring phase");
+    auto foam=ring;
+    foam.slope=0;
+    foam.phase=0;
+    foam.foam=1;
+    send(foam);
+    const auto crest=masked({});
+    require(int(at(crest,sampleX,cy)[0])>int(at(flat,sampleX,cy)[0])+20 &&
+            hitEqual(calm,pick(sampleX)),"foam changed normals or stayed invisible");
+    const BwRipple pair[]={ring,foam};
+    check(bw_ripples(d,pair,2));
+    masked({});
+    require(hitEqual(moving,pick(sampleX)),"overlapping contact lost tilt");
+    auto fine=ring;
+    fine.wavelength=.002f;
+    send(fine);
+    require(masked({})==flat,"unresolved wave aliased");
+    // At the origin a radial differential alone is zero. A packet
+    // smaller than the sample must also disappear at its exact centre.
+    const auto saved=view.camera;
+    BwRipple tiny{0,-5,0,.002f,.004f,0,0,1};
+    int worst=0;
+    for(int i=-4;i<=4;++i) {
+        view.camera.eye.x=view.camera.target.x=units*i/8;
+        clear();
+        auto control=masked({});
+        send(tiny);
+        auto under=masked({});
+        worst=std::max(worst,std::abs(int(at(control,cx,cy)[0])-int(at(under,cx,cy)[0])));
+    }
+    view.camera=saved;
+    view.camera.eye.y=.08f;
+    clear();
+    auto close=masked({});
+    send(tiny);
+    auto near=masked({});
+    int gain=int(at(near,cx,cy)[0])-int(at(close,cx,cy)[0]);
+    std::cout<<"subpixel packet peak "<<worst<<" close gain "<<gain<<"\n";
+    require(worst==0 && gain>15,"subpixel ring centre");
+    view.camera=saved;
+    if(!quality) {
+        // The direction to the centre is perpendicular to the long axis
+        // of this grazing pixel. Compare the light reaching that pixel
+        // with a dense independent ray-plane integral as the view slides.
+        BwRipple graze{-.04f,-5,.04f,.06f,.12f,0,0,1};
+        auto red=[&] {
+            check(bw_draw_water(d,&view,items,2,&water));
+            require(pick(cx).instance==id,"no water at grazing sample");
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            float r=0;
+            glReadPixels(cx,cy,1,1,GL_RED,GL_FLOAT,&r);
+            require(glGetError()==GL_NO_ERROR && std::isfinite(r),"invalid foam radiance");
+            return r;
+        };
+        double peak=0,wave=0,residual=0,temporal=0;
+        view.camera.up={0,1,0};
+        constexpr int crossings[]={0,5,10,15,20,30,45,60,75,90,105,120,135,150,165,175,180,0,30};
+        constexpr int firstCross=57;
+        for(int step=0;step<firstCross+int(std::size(crossings))*5;++step) {
+            int pose=step-firstCross;
+            double slide=pose>=0?.0005*(pose%5):step>=25?0.:step>=20?.0005*(step-20):step>=13?.00053*(step-13):step>=9?0:.002*step;
+            double y=step>=13?1.8:step==12?1.05*units:step==9?1.8:.3;
+            double z=step==9?2.4:std::sqrt(9.-y*y);
+            view.camera.eye={0,float(y),float(-5+slide+z)};
+            view.camera.target={0,0,float(-5+slide)};
+            clear();
+            double dry=red();
+            BwRipple contacts[]={graze,graze};
+            contacts[1].x=.04f;
+            if(step==11) contacts[1].z-=.08f;
+            if(step==12) contacts[0]={0,-5,2.45f,1.f,6.f,0,0,1};
+            if(step>=13) contacts[0]={-.6f,-5,.6f,.23f,.002f,0,0,1};
+            if(step>=18) {
+                contacts[1]=contacts[0];
+                if(step==19) contacts[1].phase=3.14159265f;
+                if(step>=20) { contacts[1].x=0; contacts[1].z=-5.6f; }
+            }
+            // A resolved single packet must retain the same mean foam
+            // as its unresolved carrier turns across the pixel grid.
+            if(pose>=0) {
+                double angle=crossings[pose/5]*(3.141592653589793/180.);
+                contacts[1].x=float(-.6*std::cos(angle));
+                contacts[1].z=float(-5.-.6*std::sin(angle));
+                if(pose/5==int(std::size(crossings))-2) contacts[1].wavelength=.00342f;
+                if(pose/5==int(std::size(crossings))-1)
+                    contacts[0].half_width=contacts[1].half_width=4.f;
+            } else if(step>=25) {
+                double angle=(step-25)*(3.141592653589793/32.);
+                contacts[0].x=float(-.6*std::cos(angle));
+                contacts[0].z=float(-5.-.6*std::sin(angle));
+            }
+            bool paired=pose>=0 || step==10 || step==11 || (step>=18 && step<=24);
+            check(bw_ripples(d,contacts,paired?2:1));
+            double actual=(red()-dry)/(.8*view.sky.x-dry);
+            double expected=0;
+            constexpr int grid=128;
+            for(int j=0;j<grid;++j) for(int i=0;i<grid;++i) {
+                double sx=units*((i+.5)/grid-.5),sy=units*((j+.5)/grid-.5);
+                double k=y/(y-z*sy/3.);
+                auto visible=[&](BwRipple p) {
+                    double gap=std::hypot(sx*k-p.x,slide-(3.*sy/y)*k-(5.+p.z))-p.radius;
+                    double q=gap/p.half_width;
+                    if(std::abs(q)>=1.) return 0.;
+                    double a=std::clamp((std::cos(2*3.141592653589793*gap/p.wavelength+p.phase)+.32)/1.32,0.,1.);
+                    return (1.-q*q)*(1.-q*q)*a*a*(3.-2.*a);
+                };
+                double f=visible(contacts[0]);
+                if(paired) f+=(1.-f)*visible(contacts[1]);
+                expected+=f;
+            }
+            expected/=grid*grid;
+            require(std::isfinite(actual),"invalid foam visibility");
+            peak=std::max(peak,std::abs(actual-expected));
+            if(step==0 || (step>=8 && step<25) || (step>=25 && pose<0 && step%8==0) || (pose>=0 && (pose%5==0 || (pose/5==5) || std::abs(actual-expected)>.04)))
+                std::cout<<"oblique foam "<<step<<" predicted "<<expected<<" observed "<<actual<<"\n";
+            if((step && step<9) || (step>13 && step<=17) || (step>20 && step<=24) || (step>25 && pose<0) || (pose>=0 && pose%5))
+                temporal=std::max(temporal,std::abs(actual-expected-residual));
+            residual=actual-expected;
+            if(step==9) wave=actual;
+        }
+        std::cout<<"peak foam errors "<<peak<<" temporal "<<temporal<<"\n";
+        require(peak<.07 && temporal<.04 && wave>.90,"grazing foam coverage");
+        // A third crest overlaps the first one while the second crosses.
+        // Permuting the same three packets or crossing equal strengths
+        // must not select a different history for the foam.
+        view.camera.eye={0,1.8f,-2.6f};
+        view.camera.target={0,0,-5};
+        clear();
+        double base=red();
+        double previous=0;
+        for(float amount:{1.f,.98f,.97f}) {
+            BwRipple abc[]={{-.60f,-5,.60f,.23f,.002f,0,0,.98f},
+                            {0,-5.6f,.60f,.23f,.002f,0,0,amount},
+                            {-.55f,-5,.55f,.23f,.002f,0,0,.98f}};
+            auto read=[&] {
+                check(bw_ripples(d,abc,3));
+                return (red()-base)/(.8*view.sky.x-base);
+            };
+            double first=read();
+            std::swap(abc[1],abc[2]);
+            double other=read();
+            std::cout<<"three packets "<<amount<<" ABC "<<first<<" ACB "<<other<<"\n";
+            require(std::abs(first-other)<.003 && std::abs(first-.637)<.045 &&
+                    (!previous || std::abs(first-previous)<.01),"unstable foam overlap");
+            previous=first;
+        }
+        view.camera=saved;
+    }
+    std::array<BwRipple,17> maximum;
+    maximum.fill(ring);
+    check(bw_ripples(d,maximum.data(),16));
+    masked({});
+    require(pick(sampleX).normal.x>.96f,"ring list truncated");
+    send(ring);
+    require(masked({})==first,"ring count did not shrink");
+    auto rejectRing=[&](const BwRipple* data,size_t count) {
+        require(bw_ripples(d,data,count)!=0,"accepted invalid contact");
+        require(hitEqual(moving,pick(sampleX)) && masked({})==first,"lost prior water on rejection");
+    };
+    rejectRing(maximum.data(),17);
+    rejectRing(nullptr,1);
+    for(float BwRipple::* member:{&BwRipple::x,&BwRipple::z,&BwRipple::radius,&BwRipple::half_width,
+            &BwRipple::wavelength,&BwRipple::slope,&BwRipple::phase,&BwRipple::foam}) {
+        auto invalid=ring;
+        invalid.*member=std::numeric_limits<float>::quiet_NaN();
+        rejectRing(&invalid,1);
+    }
+    for(float BwRipple::* member:{&BwRipple::radius,&BwRipple::half_width,&BwRipple::wavelength,
+            &BwRipple::slope,&BwRipple::foam}) {
+        auto invalid=ring;
+        invalid.*member=-.01f;
+        rejectRing(&invalid,1);
+    }
+    clear();
+    require(masked({})==flat,"ring not cleared");
+    check(bw_seal_assets(d));
+    send(foam);
+    require(masked({})==crest,"missing ring after seal");
+    check(bw_rewind(d));
+    require(masked({})==flat,"ring survived rewind");
+    send(ring);
+    require(masked({})==first,"ring replay failed");
+    check(bw_clear(d));
+    load();
+    require(masked({})==flat,"ring survived reset");
+    std::cout<<"world ring tracked normal "<<moving.normal.x<<" / "<<tracked.normal.x
+             <<", foam, camera, dry floor, bounds, overlap, rewind and reset passed\n";
     std::cout<<"dry regions "<<checks<<" sample checks, "<<partial
              <<" mixed pixels, movement, overlap, reset and ordinary view passed\n";
 }

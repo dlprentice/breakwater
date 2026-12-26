@@ -4,7 +4,7 @@ Use the [development setup](README.md#set-up-a-development-workspace) or [source
 
 ## An independent workspace
 
-In the shell from the build instructions, run the following to build the two-sail scene outside the SDK. All inputs come from that SDK. The game workspace needs the Blood 0.0.23 compiler on PATH, Clang and linkable libepoxy, SDL2, libpng16, json-c, libstdc++ and libm. The setup supplies the link paths. In a new Bash shell run `source /absolute/path/to/bw4/env.sh` and `work="$BREAKWATER_ROOT"` first. With the engine-only route, install the development packages for those names.
+In the shell from the build instructions, run the following to build the two-sail scene outside the SDK. All inputs come from that SDK. The game workspace needs the Blood 0.0.23 compiler on PATH, Clang and linkable libepoxy, SDL2, libpng16, json-c, libstdc++ and libm. The setup supplies the link paths. In a new Bash shell run `source /absolute/path/to/bw5/env.sh` and `work="$BREAKWATER_ROOT"` first. With the engine-only route, install the development packages for those names.
 
 ```sh
 set -eu
@@ -77,7 +77,7 @@ as hints. Check a corrected name before using it.
 
 ## Water and motion
 
-The [two-camera launch](examples/cove/README.md) shows how to draw reflections on an existing flat mesh, use moving convex openings and preserve the real depth and ID of the floor beneath a boat. The ordinary draw path stays opaque. Rebuild with matching preview 4 Blood files and native archive before using either water call.
+The [two-camera launch](examples/cove/README.md) shows how to draw reflections on an existing flat mesh, use moving convex openings and preserve the real depth and ID of the floor beneath a boat. The ordinary draw path stays opaque. Rebuild with matching preview 5 Blood files and native archive before using either water call.
 
 ## Content limits
 
@@ -88,3 +88,58 @@ Use opaque metallic-roughness triangles, normals, UV0 and embedded PNGs. The imp
 - The [chart test](tests/chart.py) checks the embedded PNG, all four UV corners, linear vertex colours and material binding. It preserves the source file, writes a separate GLB with an explicit factor and [checks the rendered result](tests/chart.cpp). In `control.png` the first two panels should match. The third shows the doubled tint. The last shows the unmodified texture. An invalid replacement must leave `retained.png` identical to `control.png`. The caller retries the same revision with a valid selector. In `turn.png` only the first panel rotates around its local pivot.
 
 The sun vector points towards the sun. Up to sixteen local lights can be supplied with `e.lights`, four with shadows. The engine does not animate nodes or infer collision, acoustic occlusion, transparency or game state. Record those decisions and the local pivot in the caller.
+
+## Replay without reloading
+
+Load one immutable set of meshes, clips and weather for multiple runs in
+a single process. [The signal example](examples/cove/signal.blood) uses
+this to jump back to the wake. The [longer test](tests/rewind.blood) also
+checks temporary geometry and a rejected mixer replacement.
+
+1. Load only the immutable registrations with `e.glb`, `e.mesh`, `e.audio.clip` and `e.audio.stereo_clip`. Two versions of the same component can use different asset IDs.
+2. Call `e.seal_assets()?` once. All resident registrations at this moment become read-only. Instances, lights, input, audio cursors, event queues and clocks are never part of this bank. Do not replace or drop the sealed IDs.
+3. Place instances, register any temporary clips and build mutable meshes and effects. Use the normal input, drawing, picking and sample clock.
+4. Call `e.rewind()?` to re-enter. Re-place the scene, replay held input and queue new sounds. It starts at sample 0 with the same cadence ratio, clears the hardware queue, clears input and drops all mutable assets and clips. A new draw is required before a pick or capture. **Discard old transient IDs and references.** The next epoch can reuse their numbers at lower revisions. Retain clip numbers only for the sealed prefix.
+5. A real `e.reset()?` or device close releases both sets. A hard reset permits a new seal, potentially with entirely different data at the same IDs. A direct `e.audio.reset()` or replacement of the mixer invalidates fast rewind. The engine rejects missing, stale or foreign mixer ownership before changing its scene. Use full reset to recover.
+
+SDL retains its physical focus and quit state. Reset drains events. A held key may need a new press and pad axes are sampled again. A deterministic caller should replay its recorded actions. Reset preserves the device, render targets, driver queue limits and graphics context. A full reset here is **not** a cold player or OS start.
+
+The sky images, blend and haze at seal time are saved. The particle and
+ripple lists are transient. Set both from the caller's simulation after
+rewind. Draw the state before picking or [reading the pixels](docs/STREAM.md).
+For an example that changes light and covers a surface without changing
+its physical ID, see the [moving signal](examples/cove/README.md#signal-over-the-harbour).
+
+### Compare reset and rewind
+
+Use the [panel setup](README.md#optional-baku-panel) first. The optional
+rewind test runs in a disposable SDK copy. In Bash from the source root,
+keep `work` set to the development prefix.
+
+```bash
+(
+set -eu
+bank=$(mktemp -d)
+mkdir "$bank/run"
+cp -r "$work/out/sdk"/{workspace.blood,breakwater,first,probe,viewer} "$bank/"
+cp "$work/panel"/{panel,revision}.glb "$bank/run/"
+cp tests/rewind.blood "$bank/viewer/main.blood"
+export BLOOD_CACHE_DIR="$bank-cache"
+cd "$bank"
+blood build viewer.main --release -o run/bank
+cd run
+unset DISPLAY WAYLAND_DISPLAY
+LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless ./bank --check
+for k in first night
+do
+  for j in 2 3 5
+  do
+    cmp "$k.png" "$k-$j.png"
+  done
+done
+)
+```
+
+For NVIDIA EGL, unset `LIBGL_ALWAYS_SOFTWARE` and run `./bank` without
+`--check`. Both versions check six passes, including audio, an attempted
+edit to the sealed set and a rejected pick after rewind.

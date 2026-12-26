@@ -5,6 +5,7 @@
 #include <glm/gtc/type_ptr.hpp>
 #include <png.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <tuple>
@@ -229,19 +230,47 @@ void Renderer::start(int w,int h,int scale,bool filter) {
 
 void Renderer::replace(uint64_t id,const Geometry& geometry) {
     require(id!=0,"asset ID 0 is reserved");
+    auto it=assets.find(id);
+    require(it==assets.end() || !it->second->retained,"sealed asset, reset to replace");
     auto candidate=std::make_unique<Asset>(geometry);
     assets.insert_or_assign(id,std::move(candidate));
     invalidate_shadows();
     ready=false;
 }
 void Renderer::drop(uint64_t id) {
-    require(assets.erase(id)!=0,"asset is not resident");
+    auto it=assets.find(id);
+    require(it!=assets.end(),"asset is not resident");
+    require(!it->second->retained,"sealed asset, reset to drop");
+    assets.erase(it);
     invalidate_shadows();
 }
+void Renderer::seal_assets() {
+    require(!sealed,"assets already sealed");
+    for(auto& pair:assets) pair.second->retained=true;
+    retained_sky=sky;
+    retained_mist=mist;
+    sealed=true;
+}
+void Renderer::rewind() {
+    require(sealed,"seal assets before rewind");
+    std::erase_if(assets,[](const auto& pair) { return !pair.second->retained; });
+    sky=retained_sky;
+    mist=retained_mist;
+    clear_frame();
+}
 void Renderer::reset() {
-    ready=false;
+    sealed=false;
     assets.clear();
+    sky={};
+    retained_sky={};
+    mist=retained_mist={};
+    clear_frame();
+}
+void Renderer::clear_frame() {
+    ready=false;
     lamps.clear();
+    batch.clear();
+    rings.clear();
     invalidate_shadows();
     vertices.clear();
     indices.clear();
@@ -282,6 +311,280 @@ void Renderer::lights(std::span<const BwLamp> next) {
     std::vector<BwLamp> copy;
     if(!next.empty()) copy.assign(next.begin(),next.end());
     lamps.swap(copy);
+    ready=false;
+}
+
+// Keep ordinary clients on the original programs. Creating the optional
+// shader set belongs to installation, never to the camera transition.
+void Renderer::prepare_weather() {
+    if(weather) return;
+    auto next=std::make_unique<Weather>();
+    auto build=[](Program& program,const char* vertex,const char* fragment) {
+        std::string source(fragment);
+        source.insert(source.find('\n')+1,"#define WEATHER\n");
+        program.build(vertex,source.c_str());
+    };
+    build(next->ordinary,shader::scene_vert,shader::scene_frag);
+    build(next->lamps,shader::scene_vert,shader::local_frag);
+    build(next->reflection,shader::mirror_vert,shader::local_frag);
+    build(next->water,shader::water_vert,shader::water_frag);
+    build(next->composite,shader::screen_vert,shader::post_frag);
+    check("prepare atmospheric shaders");
+    weather=std::move(next);
+}
+
+void Renderer::ripples(std::span<const BwRipple> input) {
+    require(input.size()<=ripple_limit,"water ring count exceeds limit");
+    for(auto& r:input) {
+        auto distance=[](float x){return x>=.001f && x<=1000.f;};
+        require(std::abs(r.x)<=100000.f && std::abs(r.z)<=100000.f &&
+                r.radius>=0 && r.radius<=10000.f && distance(r.half_width) &&
+                distance(r.wavelength) && r.slope>=0 && r.slope<=1 &&
+                std::abs(r.phase)<=10000.f && r.foam>=0 && r.foam<=1,
+                "invalid water ring");
+    }
+    rings.assign(input.begin(),input.end());
+    ready=false;
+}
+
+void Renderer::particles(std::span<const BwParticle> input) {
+    require(input.size()<=particle_limit,"particle count exceeds limit");
+    for(auto& p:input) {
+        auto extent=[](float x){return x>0 && x<=100000.f;};
+        auto channel=[](float x){return x>=0 && x<=64.f;};
+        auto fraction=[](float x){return x>=0 && x<=1.f;};
+        require(std::abs(p.position.x)<=1e6f && std::abs(p.position.y)<=1e6f &&
+                std::abs(p.position.z)<=1e6f && extent(p.half_width) && extent(p.half_height) &&
+                std::abs(p.rotation)<=1000.f && channel(p.color.x) && channel(p.color.y) &&
+                channel(p.color.z) && fraction(p.alpha) && p.softness>=0 && p.softness<=100000.f &&
+                fraction(p.feather) && fraction(p.turbulence) && std::abs(p.phase)<=10000.f,
+                "invalid world particle");
+    }
+    if(!input.empty() && !sprites) prepare_particles();
+    batch.assign(input.begin(),input.end());
+    ready=false;
+}
+
+void Renderer::prepare_particles() {
+    auto next=std::make_unique<Sprites>();
+    auto& state=*next;
+    state.billboards.build(shader::particles_vert,shader::particles_frag);
+    state.reduce.build(shader::screen_vert,shader::particle_glow_frag);
+    for(int i=0;i<2;++i) {
+        auto special=[&](Program& program,const char* vertex,const char* fragment) {
+            std::string source(fragment);
+            source.insert(source.find('\n')+1,i?"#define WEATHER\n#define PARTICLES\n":"#define PARTICLES\n");
+            program.build(vertex,source.c_str());
+        };
+        special(state.water[i],shader::water_vert,shader::water_frag);
+        special(state.post[i],shader::screen_vert,shader::post_frag);
+    }
+    // The mirror uses only the lower-left subrectangle. Its colour is
+    // consumed by liquid() before the main view reuses the entire layer.
+    int w=width*sample_scale,h=height*sample_scale;
+    auto target=[&](int x,int y,int count,GLuint& fbo) {
+        GLuint image=state.owned.texture();
+        unit(9,image);
+        glTexStorage2D(GL_TEXTURE_2D,count,GL_RGBA16F,x,y);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,count>1?GL_LINEAR_MIPMAP_LINEAR:GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,count>1?GL_LINEAR:GL_NEAREST);
+        clamp_to_edge();
+        fbo=state.owned.framebuffer();
+        glBindFramebuffer(GL_FRAMEBUFFER,fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,image,0);
+        check("allocate particle images");
+        attached();
+        return image;
+    };
+    state.layer=target(w,h,1,state.layer_fbo);
+    state.glow=target(w,h,std::min(6,levels(w,h)),state.glow_fbo);
+    // Before bloom, this image can hold the optical path of the reflected
+    // particles. Water consumes both attachments before they are reused.
+    glBindFramebuffer(GL_FRAMEBUFFER,state.layer_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT1,GL_TEXTURE_2D,state.glow,0);
+    check("attach reflected particle path");
+    attached();
+    // The four bands share a lattice. Preparing the values once keeps a
+    // large smoke bank from evaluating 32 hashes per fragment per view.
+    // XY spans all four octaves of a unit disc, Z wraps the phase.
+    constexpr int side=52, count=640;
+    std::vector<float> lattice;
+    lattice.reserve(side*side*count);
+    for(int z=0;z<count;z++) for(int y=-side/2;y<side/2;y++) for(int x=-side/2;x<side/2;x++) {
+        vec3 p=fract(vec3(x,y,z)*vec3(.1031f,.1030f,.0973f));
+        p+=dot(p,vec3(p.y,p.z,p.x)+33.33f);
+        lattice.push_back(fract((p.x+p.y)*p.z));
+    }
+    state.density=state.owned.texture();
+    glActiveTexture(GL_TEXTURE13);
+    glBindTexture(GL_TEXTURE_3D,state.density);
+    glTexStorage3D(GL_TEXTURE_3D,1,GL_R16F,side,side,count);
+    glTexSubImage3D(GL_TEXTURE_3D,0,0,0,0,side,side,count,GL_RED,GL_FLOAT,lattice.data());
+    glTexParameteri(GL_TEXTURE_3D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_3D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_3D,GL_TEXTURE_WRAP_R,GL_REPEAT);
+    check("prepare particle noise");
+    state.array=state.owned.vao();
+    state.buffer=state.owned.buffer();
+    glBindVertexArray(state.array);
+    glBindBuffer(GL_ARRAY_BUFFER,state.buffer);
+    auto field=[](GLuint index,int n,size_t offset) {
+        glVertexAttribPointer(index,n,GL_FLOAT,GL_FALSE,sizeof(BwParticle),reinterpret_cast<void*>(offset));
+        glEnableVertexAttribArray(index);
+        glVertexAttribDivisor(index,1);
+    };
+    field(0,3,offsetof(BwParticle,position));
+    field(1,3,offsetof(BwParticle,half_width));
+    field(2,4,offsetof(BwParticle,color));
+    field(3,4,offsetof(BwParticle,softness));
+    glBindVertexArray(0);
+    check("prepare particle targets");
+    sprites=std::move(next);
+}
+
+void Renderer::paint_particles(const BwView& v,const mat4& clip,const BwWater* water,bool mirror) {
+    auto& state=*sprites;
+    auto& program=state.billboards;
+    auto eye=xyz(v.camera.eye);
+    auto forward=normalize(xyz(v.camera.target)-eye);
+    auto right=normalize(cross(forward,xyz(v.camera.up)));
+    auto up=cross(right,forward);
+    if(mirror) {
+        eye.y=2*water->level-eye.y;
+        forward.y=-forward.y;
+        right.y=-right.y;
+        up.y=-up.y;
+        up=-up;
+    }
+    // Camera-facing planes have one exact axial depth each. Sort from the
+    // original submission every time so ties survive two different views.
+    auto sorted=batch;
+    std::stable_sort(sorted.begin(),sorted.end(),[forward](const auto& a,const auto& b) {
+        return dot(xyz(a.position),forward)>dot(xyz(b.position),forward);
+    });
+    glBindFramebuffer(GL_FRAMEBUFFER,state.layer_fbo);
+    int w=mirror?pool->width:width*sample_scale, h=mirror?pool->height:height*sample_scale;
+    glViewport(0,0,w,h);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    constexpr float clear[4]{};
+    const bool paths=mirror && mist.enabled;
+    constexpr GLenum outputs[]{GL_COLOR_ATTACHMENT0,GL_COLOR_ATTACHMENT1};
+    glDrawBuffers(paths?2:1,outputs);
+    glClearBufferfv(GL_COLOR,0,clear);
+    if(paths) glClearBufferfv(GL_COLOR,1,clear);
+    program.use();
+    lighting(program,v);
+    if(!custom_air()) program.vec("airProfile",{-1.f,0.f,0.f});
+    program.vec("eye",eye);
+    program.vec("axisX",right);
+    program.vec("axisY",up);
+    program.vec("halfGrid",{w*.5f,h*.5f,0.f});
+    program.mat("clip",clip);
+    program.scalar("nearZ",v.camera.near_z);
+    program.scalar("farZ",v.camera.far_z);
+    program.scalar("fogDensity",v.fog);
+    program.scalar("waterLevel",water?water->level:0.f);
+    program.integer("wet",water?1u:0u);
+    if(water && !mirror) unit(8,pool->behind);
+    program.integer("mirrored",mirror?1u:0u);
+    glActiveTexture(GL_TEXTURE13);
+    glBindTexture(GL_TEXTURE_3D,state.density);
+    unit(9,mirror?pool->distance:depth);
+    glBindVertexArray(state.array);
+    glBindBuffer(GL_ARRAY_BUFFER,state.buffer);
+    glBufferData(GL_ARRAY_BUFFER,sorted.size()*sizeof(BwParticle),sorted.data(),GL_STREAM_DRAW);
+    check("upload particle instances");
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_ONE,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+    glDrawArraysInstanced(GL_TRIANGLE_STRIP,0,4,GLsizei(sorted.size()));
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+    glBindFramebuffer(GL_FRAMEBUFFER,scene_fbo);
+    glViewport(0,0,width*sample_scale,height*sample_scale);
+    unit(9,state.layer);
+    if(paths) unit(12,state.glow);
+    check("particle layer");
+}
+
+void Renderer::reduce_particles() {
+    auto& state=*sprites;
+    glBindFramebuffer(GL_FRAMEBUFFER,state.glow_fbo);
+    glViewport(0,0,width*sample_scale,height*sample_scale);
+    state.reduce.use();
+    unit(0,hdr);
+    glBindVertexArray(empty);
+    glDrawArrays(GL_TRIANGLES,0,3);
+    glBindFramebuffer(GL_FRAMEBUFFER,final_fbo);
+    unit(12,state.glow);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    check("particle bloom");
+}
+
+void Renderer::haze(const BwHaze& h) {
+    auto valid=[](float c) { return c>=0.f && c<=64.f; };
+    require(h.enabled<=1 && valid(h.color.x) && valid(h.color.y) && valid(h.color.z) &&
+            valid(h.sun_glow) && h.start_distance>=0.f && h.start_distance<=1000000.f &&
+            std::abs(h.base_height)<=1000000.f && h.falloff>=0.f && h.falloff<=10.f,
+            "invalid haze settings");
+    if(h.enabled) prepare_weather();
+    mist=h;
+    ready=false;
+}
+
+void Renderer::sky_image(uint32_t w,uint32_t h,std::span<const BwVec3> pixels,bool second) {
+    require(w<=4096 && h<=2048 && w==2*h && size_t(w)*h==pixels.size(),
+            "expected a 2:1 panorama up to 4096x2048 or empty 0x0");
+    if(second)
+        require(sky.image && (!h || int(h)==sky.image->height),"second sky must match the first");
+    Sky next=second ? sky : Sky{};
+    next.pose.blend=0.f;
+    auto& target=second ? next.second : next.image;
+    target.reset();
+    if(!pixels.empty()) {
+        auto linear=[](float c) { return c>=0.f && c<=60000.f; };
+        for(auto c:pixels)
+            require(linear(c.x) && linear(c.y) && linear(c.z),"expected linear sky channels in [0,60000]");
+        prepare_weather();
+        auto image=std::make_shared<Panorama>();
+        image->height=int(h);
+        // A pole has no longitude. Average the polar cap in double precision
+        // before the radiance is quantized into the display texture.
+        auto mean=[&](size_t start) {
+            dvec3 sum(0.);
+            for(auto p:pixels.subspan(start,w)) sum+=dvec3(xyz(p));
+            return vec3(sum/double(w));
+        };
+        image->north=mean(0);
+        image->south=mean(pixels.size()-w);
+        image->texture=image->owned.texture();
+        auto texture=image->texture;
+        int levels=1;
+        for(auto n=w;n>1;n>>=1) ++levels;
+        // Allocate independently. A failed upload leaves the last usable map in place.
+        unit(second?11:10,texture);
+        glTexStorage2D(GL_TEXTURE_2D,levels,GL_RGBA16F,GLsizei(w),GLsizei(h));
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,GLsizei(w),GLsizei(h),GL_RGB,GL_FLOAT,pixels.data());
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        check("upload sky");
+        target=std::move(image);
+    }
+    sky=std::move(next);
+    ready=false;
+}
+
+void Renderer::sky_view(const BwSkyView& pose) {
+    require(sky.image!=nullptr,"install a sky image before changing its view");
+    require(std::abs(pose.yaw)<=1000.f && pose.energy>=0.f && pose.energy<=64.f &&
+            pose.sun_disc>=0.f && pose.sun_disc<=1.f,
+            "invalid sky yaw, energy or sun disc");
+    require(pose.blend>=0.f && pose.blend<=1.f && (!pose.blend || sky.second),
+            "expected a sky blend in [0,1] with a second image for a nonzero weight");
+    sky.pose=pose;
     ready=false;
 }
 
@@ -381,7 +684,7 @@ void Renderer::light_uniforms(Program& program) {
     glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY,layer && cube_storage?cube_texture:0);
 }
 
-void Renderer::lighting(Program& program,const BwView& v) {
+void Renderer::lighting(Program& program,const BwView& v,float projected_height) {
     program.vec("eye",xyz(v.camera.eye));
     program.vec("towardSun",normalize(xyz(v.sun_direction)));
     program.vec("irradiance",xyz(v.sunlight));
@@ -390,6 +693,29 @@ void Renderer::lighting(Program& program,const BwView& v) {
     program.vec("intensity",xyz(v.intensity));
     program.scalar("seconds",v.time_seconds);
     program.integer("style",v.style);
+    if(!custom_air()) return;
+    program.vec("airColor",xyz(mist.color));
+    program.vec("airProfile",vec3(mist.enabled?mist.start_distance:-1.f,mist.base_height,mist.falloff));
+    program.scalar("airGlow",mist.sun_glow);
+    if(sky.image) {
+        unit(10,sky.image->texture);
+        if(projected_height<=0.f) projected_height=float(height*sample_scale);
+        float angular=2.f*std::tan(.5f*v.camera.vertical_fov)/projected_height;
+        float row=3.14159265f/float(sky.image->height);
+        float footprint=angular/row;
+        float t=sky.pose.blend;
+        auto& b=t>0 ? *sky.second : *sky.image;
+        if(t>0.f) unit(11,b.texture);
+        program.scalar("skyMix",t);
+        program.scalar("polarRadius",std::min(.25f,1.5f*std::max(angular,row)));
+        program.vec("northPole",mix(sky.image->north,b.north,t));
+        program.vec("southPole",mix(sky.image->south,b.south,t));
+        auto yaw=float(std::remainder(double(sky.pose.yaw)/6.283185307179586,1.));
+        program.vec("panorama",vec3(yaw,sky.pose.energy,footprint));
+    } else {
+        program.vec("panorama",vec3(0.f,0.f,-1.f));
+    }
+    program.scalar("solarDisc",float(sky.pose.sun_disc));
 }
 
 void Renderer::submit(Program& program,std::span<const BwInstance> items,const mat4& clip,bool shadows,bool two_sided) {
@@ -460,9 +786,9 @@ void Renderer::ensure_pool() {
 
 void Renderer::reflect(const BwView& v,std::span<const BwInstance> items,
                        const mat4& mirror_clip,const mat4& light_clip,float level) {
-    auto& program=pool->reflection;
+    auto& program=sky.image?weather->reflection:pool->reflection;
     program.use();
-    lighting(program,v);
+    lighting(program,v,pool->height*mirror_scale);
     light_uniforms(program);
     program.mat("lightClip",light_clip);
     program.scalar("shadowScale",2*v.shadow_extent/resolution);
@@ -553,11 +879,24 @@ void Renderer::liquid(const BwView& v,const BwWater& water,const BwInstance& sur
                       const mat4& clip,const mat4& mirror_clip,const WaterMask& mask) {
     glCopyImageSubData(depth,GL_TEXTURE_2D,0,0,0,0,pool->behind,GL_TEXTURE_2D,0,0,0,0,
                        width*sample_scale,height*sample_scale,1);
-    auto& program=pool->surface;
+    auto& program=!batch.empty()?sprites->water[custom_air()]:
+                  custom_air()?weather->water:pool->surface;
     program.use();
     mask.upload(program);
+    program.integer("rippleCount",uint32_t(rings.size()));
+    if(!rings.empty()) {
+        vec4 radius[ripple_limit], wave[ripple_limit];
+        for(size_t i=0;i<rings.size();++i) {
+            const auto& r=rings[i];
+            radius[i]={r.x-v.camera.eye.x,r.z-v.camera.eye.z,r.radius,r.half_width};
+            wave[i]={r.wavelength,r.slope,r.phase,r.foam};
+        }
+        glUniform4fv(program.loc("rings[0]"),GLsizei(rings.size()),value_ptr(radius[0]));
+        glUniform4fv(program.loc("waveshape[0]"),GLsizei(rings.size()),value_ptr(wave[0]));
+    }
     lighting(program,v);
     program.mat("mirrorClip",mirror_clip);
+    if(custom_air()) program.mat("worldFromMirror",inverse(mirror_clip));
     program.scalar("mirrorScale",mirror_scale);
     program.vec("body",xyz(water.body));
     program.scalar("slope",water.slope);
@@ -577,6 +916,7 @@ GLuint Renderer::draw(const BwView& v,std::span<const BwInstance> items,const Bw
                       std::span<const BwWaterCorner> dry) {
     ready=false;
     const WaterMask mask(dry,v.camera.eye);
+    const bool effects=!batch.empty() && !(v.style&16u);
     for(const auto& item:items) require(assets.contains(item.asset),"unknown mesh ID");
     const auto& c=v.camera;
     require(c.near_z>0 && c.near_z<c.far_z && c.vertical_fov>0 && c.vertical_fov<3.14159f,
@@ -657,7 +997,8 @@ GLuint Renderer::draw(const BwView& v,std::span<const BwInstance> items,const Bw
     // image copy when no opaque fragments are drawn. Make the storage clear explicit.
     if(surface) glClearTexImage(depth,0,GL_DEPTH_COMPONENT,GL_FLOAT,zero);
     else glClear(GL_DEPTH_BUFFER_BIT);
-    auto& main_pass=lamps.empty()?scene:lamp_scene;
+    auto& main_pass=sky.image ? (lamps.empty()?weather->ordinary:weather->lamps)
+                               : (lamps.empty()?scene:lamp_scene);
     main_pass.use();
     lighting(main_pass,v);
     if(!lamps.empty()) light_uniforms(main_pass);
@@ -668,28 +1009,33 @@ GLuint Renderer::draw(const BwView& v,std::span<const BwInstance> items,const Bw
     unit(2,0);
     if(surface) {
         reflect(v,items,mirror_clip,light_clip,water->level);
+        if(effects) paint_particles(v,mirror_clip,water,true);
         main_pass.use();
         glBindFramebuffer(GL_FRAMEBUFFER,scene_fbo);
         glViewport(0,0,width*sample_scale,height*sample_scale);
     }
     submit(main_pass,items,clip,false);
     if(surface) liquid(v,*water,*surface,clip,mirror_clip,mask);
+    if(effects) paint_particles(v,clip,surface?water:nullptr,false);
 
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
+    if(effects) reduce_particles();
     glViewport(0,0,width,height);
     const bool filter=edge_fbo && !(v.style&16u);
     glBindFramebuffer(GL_FRAMEBUFFER,filter?edge_fbo:final_fbo);
     unit(0,hdr);
-    glGenerateMipmap(GL_TEXTURE_2D);
+    if(!effects) glGenerateMipmap(GL_TEXTURE_2D);
     unit(1,depth);
     unit(2,normal);
-    post.use();
-    lighting(post,v);
-    post.mat("worldFromClip",inverse(clip));
-    post.scalar("exposure",v.exposure);
-    post.scalar("fogDensity",v.fog);
-    post.integer("sampleScale",sample_scale);
+    auto& composite=effects?sprites->post[custom_air()]:
+                    custom_air()?weather->composite:post;
+    composite.use();
+    lighting(composite,v);
+    composite.mat("worldFromClip",inverse(clip));
+    composite.scalar("exposure",v.exposure);
+    composite.scalar("fogDensity",v.fog);
+    composite.integer("sampleScale",sample_scale);
     glBindVertexArray(empty);
     glDrawArrays(GL_TRIANGLES,0,3);
     if(filter) {
@@ -717,13 +1063,30 @@ GLuint Renderer::draw(const BwView& v,std::span<const BwInstance> items,const Bw
     return final_fbo;
 }
 
+void Renderer::read_rgba(uint8_t* bytes,size_t count) {
+    require(ready,"no completed frame");
+    const size_t stride=size_t(width)*4;
+    require(bytes && count==stride*height,"expected width * height * 4 RGBA bytes");
+    glBindFramebuffer(GL_READ_FRAMEBUFFER,final_fbo);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glReadnPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,GLsizei(count),bytes);
+    check("read pixels");
+}
+
+void Renderer::pixels(uint8_t* bytes,size_t count) {
+    read_rgba(bytes,count);
+    const size_t stride=size_t(width)*4;
+    // OpenGL starts at the bottom left. Reuse the caller's storage.
+    for(int y=0;y<height/2;++y) {
+        auto* a=bytes+y*stride;
+        std::swap_ranges(a,a+stride,bytes+(height-1-y)*stride);
+    }
+}
+
 void Renderer::capture(const std::string& path) {
     require(ready,"no completed frame");
     std::vector<uint8_t> bytes(size_t(width)*height*4);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER,final_fbo);
-    glReadBuffer(GL_COLOR_ATTACHMENT0);
-    glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,bytes.data());
-    check("capture");
+    read_rgba(bytes.data(),bytes.size());
     png_image image{};
     image.version=PNG_IMAGE_VERSION;
     image.width=width;

@@ -1,0 +1,147 @@
+namespace cove
+
+// A coast signal seen from the end of a wooden pier. The whole particle
+// field is a pure function of the tick. Drawing or scrubbing cannot spawn twice.
+priv struct Seed { n:u64 }
+priv fn Seed.roll(mut s:Seed) -> f32 {
+    s.n=(s.n*48271)%2147483647
+    s.n.to_f32()/2147483648.0
+}
+priv fn random_table(seed:u64) -> Vec<f32> {
+    let rnd=Seed {n:seed}
+    let grid:Vec<f32>=Vec.with_capacity(65536)
+    for i in 0..65536 {grid.push(rnd.roll())}
+    grid
+}
+priv fn ramp(x:f32) -> f32 {
+    let t=std.f32.min(1.0,std.f32.max(0.0,x))
+    t*t*(3.0-2.0*t)
+}
+priv fn flare(t:f32) -> breakwater.V3 {
+    v(-6.0+2.26*t+0.064*t*t,(4.4-t)*(1.028+0.04*t),-10.0+1.52*t)
+}
+priv fn brightness(t:f32) -> f32 {
+    (0.89+0.062*(21.4*t).sin()+0.048*(36.8*t).cos())*ramp((4.45-t)*10.0)
+}
+priv fn field(t:f32,show_spray:bool) -> Vec<breakwater.Particle> {
+    let batch:Vec<breakwater.Particle> = []
+    let hot=v(1.0,0.066,0.014)
+    let light=brightness(t)
+    let at=flare(t)
+    let rnd=Seed {n:43283}
+    // Smoke left by the signal. Emission numbers, not frame numbers,
+    // determine the billow shape and spin.
+    for j in 0..272 {
+        let born=j.to_f32()/48.0-1.23
+        let drift=rnd.roll()-0.5
+        let seed=rnd.roll()*63.0
+        let lift=rnd.roll()
+        let softness=rnd.roll()
+        let age=t-born
+        if born>4.394 || age<0.0 || age>3.7 {continue}
+        let radius=0.052+(0.18+0.104*softness)*age
+        let ease=1.0-ramp(age/3.7)
+        let alpha=(0.33+0.17*softness)*ease*ramp(age*13.0)
+        let p=flare(born).plus(v(-0.27*age+radius*0.48*(2.17*age+seed).sin(),
+                (0.224+lift*0.094)*age+radius*0.49*(2.49*age+drift*11.0).cos(),
+                drift*radius+0.091*age))
+        let d=p.minus(at)
+        let light_at=light*0.29/(0.13+d.dot(d))
+        let tone=v(0.081,0.105,0.15).times(0.65+0.65*lift).plus(hot.times(light_at))
+        batch.push(breakwater.Particle {position:p,half_width:radius*1.33,half_height:radius,
+            rotation:seed+age*drift,color:tone.times(alpha),alpha,softness:radius,
+            feather:0.91,turbulence:0.91,phase:seed+0.49*age})
+    }
+    // Dropping embers and the luminous trail. Close to the source the
+    // same positions also drive a small light on the physical geometry.
+    for j in 0..710 {
+        let born=j.to_f32()/144.0-0.5
+        let spin=rnd.roll()*6.2832
+        let power=rnd.roll()
+        let lift=rnd.roll()
+        let life=0.18+0.45*rnd.roll()
+        let age=t-born
+        if born>4.4 || age<0.0 || age>life {continue}
+        let dir=v(spin.cos()*(0.43+power),1.88*lift-1.28,spin.sin())
+        let p=flare(born).plus(dir.times(age)).plus(v(0.0,-4.905*age*age,0.0))
+        if p.y<0.0 {continue}
+        let power_at=ramp(1.0-age/life)*(0.35+power)
+        batch.push(breakwater.Particle {position:p,half_width:0.005+0.006*power,
+            half_height:0.019+age*0.032,rotation:-dir.x*0.61,
+            color:v(9.1,1.28+1.58*lift,0.15).times(power_at),alpha:0.0,softness:0.023,feather:0.97})
+    }
+    if light>0.0 {
+        batch.push(breakwater.Particle {position:at,half_width:0.072,half_height:0.067,
+            color:v(63.0,24.0,5.0).times(light),alpha:0.0,softness:0.037,feather:0.84})
+        batch.push(breakwater.Particle {position:at,half_width:0.234,half_height:0.234,
+            color:hot.times(2.7*light),alpha:0.0,softness:0.07})
+        batch.push(breakwater.Particle {position:at,half_width:0.71,half_height:0.71,
+            color:hot.times(0.21*light),alpha:0.0,softness:0.12})
+    }
+    if show_spray && t>4.4 {
+        let contact=flare(4.4)
+        for j in 0..470 {
+            let age=t-4.4-0.19*rnd.roll()
+            let spin=rnd.roll()*6.2832
+            let speed=0.59+1.24*rnd.roll()
+            let up=(5.9-1.5*speed)*(0.35+0.74*rnd.roll())
+            let p=contact.plus(v((0.92+speed*spin.cos())*age,age*(up-4.905*age),
+                         (speed*spin.sin()+0.47)*age))
+            if age<=0.0 || p.y<=0.0 {continue}
+            let k=1.0-ramp(age/1.1)
+            let alpha=0.62*k
+            let size=if j<64 {0.064+0.078*k} else {0.006+0.008*k}
+            let tint=v(0.38,0.54,0.77).plus(hot.times(1.45*ramp((4.72-t)*4.0)))
+            batch.push(breakwater.Particle {position:p,half_width:size,half_height:size*1.67,
+                rotation:-spin.cos()*(up-9.81*age)*0.177, color:tint.times(alpha),alpha,
+                softness:0.058,feather:0.94,turbulence:if j<64 {0.95} else {0.0},phase:spin+t*2.15})
+        }
+    }
+    batch
+}
+priv fn shot(mut e:breakwater.Engine, tick:u32, batch:[breakwater.Particle]) -> breakwater.Camera
+        needs { breakwater.Device } fails { breakwater.Fault } {
+    let view=frame(mut e,tick)?
+    let t=tick.to_f32()/30.0
+    let a=ramp(t/4.6)
+    e.sky_view(breakwater.SkyView {energy:0.83, sun_disc:0.0, blend:ramp(t/7.0)})?
+    let zoom=ramp(t/2.68)*ramp((6.32-t)/2.7)
+    view.camera.eye=v(-1.63+2.68*ramp(t/5.9),1.448+0.163*(0.87*t).sin(),4.89+0.33*(t*0.55).cos())
+    view.camera.target=v(-2.08+5.97*a,1.78-1.35*a,-6.65+2.10*a)
+    view.camera.vertical_fov=0.78-0.294*zoom
+    view.sky=v(0.147,0.212,0.356)
+    view.sunlight=v(0.098,0.127,0.214)
+    view.exposure=0.88
+    view.fog=0.0047
+    let bow=e.instance(104)?.pose.point(v(-1.44,0.538,0.13))
+    e.lights([breakwater.Lamp {position:v(-1.183,1.49,1.6),intensity:v(0.84,0.222,0.048),radius:0.139,range:3.96},
+              breakwater.Lamp {position:bow,intensity:v(0.238,0.087,0.016),radius:0.133,range:1.65},
+              breakwater.Lamp {position:flare(t),intensity:v(18.18,1.19,0.156).times(brightness(t)),radius:0.148,range:12.0}])?
+    e.particles(batch)?
+    let dry=waterline(e.instance(104)?.pose,0.0)
+    e.draw_water_masked(view,breakwater.Water {instance:102,slope:0.039,foam:0.17},dry)?
+    view.camera
+}
+
+// One impact on an existing wave field. Group speed of a gravity wave
+// is half its phase speed. The envelope travels more slowly than the crests.
+priv fn waves(tick:u32) -> Vec<breakwater.Ripple> {
+    let result:Vec<breakwater.Ripple>=[]
+    if tick<132 {return result}
+    let age=(tick-132).to_f32()/30.0
+    let center=flare(4.4)
+    for i in 0..3 {
+        let lambda=if i==0 {0.68} else if i==1 {0.38} else {0.20}
+        let start=if i==0 {0.0} else if i==1 {0.16} else {0.42}
+        let t=age-start
+        if t<0.0 {continue}
+        let k=6.2831853/lambda
+        let r=0.5*(9.81/k).sqrt()*t
+        let weight=ramp(t/0.13)*ramp(1.0-t/(2.4+2.5*lambda))/(1.0+0.86*r)
+        result.push(breakwater.Ripple {x:center.x,z:center.z,
+            radius:r+0.085,half_width:lambda*(0.88+t*0.19),wavelength:lambda,
+            slope:(0.20+0.18*lambda)*weight,phase:-k*r,
+            foam:weight*ramp(1.0-t/1.5)*0.86})
+    }
+    result
+}

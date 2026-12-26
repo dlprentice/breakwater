@@ -37,6 +37,31 @@ void geometry(const Bytes& doc) {
     std::cout<<"GLB factors and linear vertex colour, tagged PNG, UVs, handedness, sampler and IDs passed\n";
 }
 
+void verify_pixels(uint64_t id,const char* name,size_t width=800,size_t height=200) {
+    png_image image{};
+    image.version=PNG_IMAGE_VERSION;
+    require(png_image_begin_read_from_file(&image,name),"missing pixel control");
+    require(image.width==width && image.height==height,"wrong pixel dimensions");
+    image.format=PNG_FORMAT_RGBA;
+    Bytes expected(PNG_IMAGE_SIZE(image));
+    require(png_image_finish_read(&image,nullptr,expected.data(),0,nullptr),"could not decode pixel control");
+    png_image_free(&image);
+    Bytes out(expected.size()+2,0x5a);
+    auto* pixels=out.data()+1;
+    const auto count=expected.size();
+    require(bw_pixels(id,nullptr,count)!=0 && bw_pixels(id,pixels,count-1)!=0 &&
+            bw_pixels(id,pixels,count+1)!=0 && out==Bytes(count+2,0x5a),"accepted or touched invalid output");
+    for(int repeat=0;repeat<2;++repeat) {
+        // A pick leaves a different read attachment bound.
+        BwHit hit{};
+        check(bw_pick(id,0,0,&hit));
+        check(bw_pixels(id,pixels,count));
+        require(out.front()==0x5a && out.back()==0x5a &&
+                std::memcmp(pixels,expected.data(),count)==0,"display pixels differ from PNG");
+        pixels[0]^=0xff;
+    }
+}
+
 void verify_png(bool overlay=false,bool dot=false,bool lit=false) {
     png_image image{};
     image.version=PNG_IMAGE_VERSION;
@@ -89,8 +114,17 @@ void run(uint32_t flags) {
         auto bridge=[&](const Bytes& b,const char *name) {
             return bw_glb(id,1,b.data(),b.size(),(const uint8_t*)name,std::strlen(name));
         };
+        Bytes raw(800*200*4,0x5a);
+        auto stale=[&] {
+            require(bw_pixels(id,raw.data(),raw.size())!=0 && raw==Bytes(raw.size(),0x5a),
+                    "stale or modified output pixels");
+        };
+        stale();
         bool isolated=false;
-        std::thread thread([&] { isolated=bw_clear(id)!=0 && !bw_open(bw_abi(),64,64,flags); });
+        std::thread thread([&] {
+            isolated=bw_clear(id)!=0 && bw_seal_assets(id)!=0 && bw_rewind(id)!=0 &&
+                     !bw_open(bw_abi(),64,64,flags);
+        });
         thread.join();
         require(isolated,"must reject cross-thread use or a second device");
         check(bridge(input,"Tile."));
@@ -116,6 +150,7 @@ void run(uint32_t flags) {
             require(bw_draw(id,&view,missing,2)!=0,"accepted draw with missing second mesh");
         require(bw_pick(id,100,100,&hit)!=0 && bw_capture(id,(const uint8_t*)"stale.png",9)!=0,
                 "failed draw exposed stale frame");
+        stale();
         check(bw_draw(id,&view,&item,1));
         require(bw_draw(id,nullptr,&item,1)!=0 && bw_pick(id,100,100,&hit)!=0,
                 "invalid draw exposed previous frame");
@@ -129,6 +164,7 @@ void run(uint32_t flags) {
             require(std::string((char*)detail,length).starts_with("frame: GL error "),
                     "injected error did not reach end of render submission");
             require(bw_pick(id,100,100,&hit)!=0,"readback allowed after failed submission");
+            stale();
         }
         check(bw_draw(id,&view,&item,1));
         for(int i=0;i<4;++i) {
@@ -139,6 +175,16 @@ void run(uint32_t flags) {
         require(bw_pick(id,800,0,&hit)!=0,"accepted an out-of-bounds pixel");
         check(bw_capture(id,(const uint8_t*)"tint.png",8));
         verify_png();
+        bool refused=false;
+        std::thread reader([&] {
+            uint8_t detail[256]{};
+            const int rc=bw_pixels(id,raw.data(),raw.size());
+            const auto n=bw_message(detail,sizeof detail);
+            refused=rc!=0 && std::string((char*)detail,n)=="device closed or wrong owner thread";
+        });
+        reader.join();
+        require(refused && raw==Bytes(raw.size(),0x5a),"foreign thread read a completed frame");
+        verify_pixels(id,"tint.png");
         // Only the upper-right of four subsamples sees this nearer, tilted red chip.
         // The single centre sample misses it. A lower-left read or inverted y is wrong.
         BwVertex chip[4]{};
@@ -177,12 +223,14 @@ void run(uint32_t flags) {
         const uint32_t order[]={0,1,2,3,5,4,6,0,1};
         check(bw_overlay(id,hud,6,order,6));
         require(bw_pick(id,100,45,&hit)!=0,"stale frame after overlay");
+        stale();
         require(bw_overlay(id,hud,6,order,9)!=0,"accepted out-of-range overlay index");
         check(bw_draw(id,&view,&item,1));
         check(bw_pick(id,100,45,&hit));
         require(hit.instance==item.id,"overlay affected world picking");
         check(bw_capture(id,(const uint8_t*)"hud.png",7));
         verify_png(true);
+        verify_pixels(id,"hud.png");
         // A lit triangle runs through the optional edge filter before the same
         // screen-space overlay. The albedo diagnostic intentionally bypasses it.
         constexpr float positions[][2]={{70,15},{70,185},{180,139}};
@@ -199,6 +247,7 @@ void run(uint32_t flags) {
         require(hit.instance==item.id && hit.material==2049,"lit edge changed a background hit");
         check(bw_capture(id,(const uint8_t*)"lit.png",7));
         verify_png(true,false,true);
+        verify_pixels(id,"lit.png");
         check(bw_status(id,&after));
         require(before.now_ns<=after.now_ns && after.now_ns!=0 && !after.swap_interval &&
                 !after.queued_frames,"invalid offscreen status");
@@ -207,20 +256,56 @@ void run(uint32_t flags) {
         require(bw_capture(id,(const uint8_t*)"hud.png",7)!=0,"capture overwrote an earlier frame");
         check(bw_capture(id,(const uint8_t*)"clean.png",9));
         require(read("tint.png")==read("clean.png"),"stale UI after clear");
+        require(bw_rewind(id)!=0,"unsealed rewind accepted");
+        check(bw_pick(id,100,100,&hit));
+        check(bw_drop_asset(id,2));
+        check(bw_seal_assets(id));
+        require(bw_seal_assets(id)!=0 && bw_drop_asset(id,1)!=0 &&
+                bridge(input,"Tile.")!=0 && bw_mesh(id,1,chip,3,face,3,&ceramic)!=0,
+                "accepted a change to the immutable bank");
+        for(int pass=0;pass<3;++pass) {
+            check(bw_mesh(id,2,chip,3,face,3,&ceramic));
+            check(bw_overlay(id,hud,6,order,6));
+            check(bw_draw(id,&lit,pair,2));
+            check(bw_draw(id,&view,pair,2));
+            check(bw_rewind(id));
+            require(bw_pick(id,100,100,&hit)!=0 && bw_capture(id,(const uint8_t*)"stale.png",9)!=0,
+                    "rewind left a readable frame");
+            stale();
+            require(bw_draw(id,&view,pair,2)!=0 && bw_drop_asset(id,2)!=0,
+                    "transient mesh survived rewind");
+            check(bw_draw(id,&view,&item,1));
+            check(bw_pick(id,100,100,&hit));
+            require(hit.instance==item.id,"rewind lost retained geometry");
+        }
+        check(bw_capture(id,(const uint8_t*)"again.png",9));
+        require(read("tint.png")==read("again.png"),"drawing after rewind changed the image");
         for(int i=0;i<6;++i) check(bw_draw(id,&view,&item,1));
         check(bw_clear(id));
-        require(bw_pick(id,0,0,&hit)!=0,"stale frame after clear");
+        require(bw_pick(id,0,0,&hit)!=0 && bw_capture(id,(const uint8_t*)"stale.png",9)!=0,
+                "stale frame after clear");
+        stale();
+        require(bw_rewind(id)!=0 && bw_draw(id,&view,&item,1)!=0,"stale asset or seal after clear");
         check(bridge(input,"Tile."));
         for(int i=0;i<6;++i) check(bw_draw(id,&view,&item,1));
         check(bw_close(id));
         require(bw_close(id)!=0,"stale device token");
+        stale();
     } catch(...) {
         bw_close(id);
         throw;
     }
-    auto next=bw_open(1,64,64,flags);
+    auto next=bw_open(1,65,63,flags);
     require(next && next!=id && bw_clear(id)!=0,"old device token reused");
+    const BwOverlay ui[]={{0,0,{1,0,0},1},{65,0,{0,1,0},1},{0,63,{0,0,1},1}};
+    const uint32_t ix[]={0,1,2};
+    check(bw_overlay(next,ui,3,ix,3));
+    BwView sky{{{0,0,1},{0,0,0},{0,1,0},.9f,.02f,100},{0,1,0},{},{.1f,.15f,.2f},1,0,0,4,0,{},{}};
+    check(bw_draw(next,&sky,nullptr,0));
+    check(bw_capture(next,(const uint8_t*)"odd.png",7));
+    verify_pixels(next,"odd.png",65,63);
     check(bw_close(next));
+    std::cout<<"RGBA readback matches HUD, lit and odd PNGs, invalid buffers and stale draws refused\n";
 }
 }
 

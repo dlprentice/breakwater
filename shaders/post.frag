@@ -44,21 +44,44 @@ vec3 tone(vec3 c) {
     return mix(mapped,vec3(dot(mapped,vec3(.2126,.7152,.0722))),.06);
 }
 
+#ifdef PARTICLES
+layout(binding=9) uniform sampler2D particleLayer;
+layout(binding=12) uniform sampler2D particleGlow;
+vec3 under(vec2 at) {
+#else
 vec3 shade(vec2 at) {
+#endif
     ivec2 where=ivec2(at*vec2(textureSize(colorBuffer,0)));
     float d=texelFetch(depthBuffer,where,0).r;
     vec4 hdr=texelFetch(colorBuffer,where,0);
     if((style&16u)!=0u) return hdr.rgb;
     vec3 pos=worldAt(at,d);
     vec3 ray=safeUnit(pos-eye);
+#ifdef WEATHER
+    if(d==0.) return daylight(ray)+irradiance*11.*smoothstep(.99987,.99993,dot(ray,towardSun))*solarDisc;
+    vec3 sky=airLight(ray);
+#else
     vec3 sky=daylight(ray)+irradiance*11.*smoothstep(.99987,.99993,dot(ray,towardSun));
     if(d==0.) return sky;
+#endif
     float distanceToSurface=length(pos-eye);
     vec3 n=texelFetch(normalBuffer,where,0).xyz;
     float ao=mix(occlusion(at,n,pos,distanceToSurface),1.,saturate(hdr.a));
+#ifdef WEATHER
+    if(airProfile.x>=0.)
+        return mix(sky,hdr.rgb*ao,transmittance(fogDensity,distanceToSurface,0.,eye.y,pos.y));
+#endif
     float density=fogDensity*exp(clamp(-.025*pos.y,-2.,2.));
     return mix(sky,hdr.rgb*ao,exp(-density*distanceToSurface));
 }
+
+#ifdef PARTICLES
+vec3 shade(vec2 at) {
+    ivec2 where=ivec2(at*vec2(textureSize(colorBuffer,0)));
+    vec4 p=texelFetch(particleLayer,where,0);
+    return min(vec3(60000.),32.*p.rgb+(1.-p.a)*under(at));
+}
+#endif
 
 void main() {
     vec2 texel=float(sampleScale)/vec2(textureSize(colorBuffer,0));
@@ -83,7 +106,11 @@ void main() {
         for(int i=0;i<6;++i) {
             float angle=float(i)*1.04719755+float(j)*.37;
             vec2 st=uv+vec2(cos(angle),sin(angle))*off;
+#ifdef PARTICLES
+            b+=max(textureLod(particleGlow,st,float(j+int(sampleScale)-1)).rgb-1.5,vec3(0));
+#else
             b+=max(textureLod(colorBuffer,st,float(j+int(sampleScale)-1)).rgb-1.5,vec3(0));
+#endif
         }
         bloom+=b/24.;
     }

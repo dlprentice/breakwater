@@ -1,8 +1,49 @@
 #include "platform.hpp"
 #include <iostream>
 #include <array>
+#include <vector>
+
+// Exercise the actual bridge in a dummy-audio SDL window. Never use speakers.
+static void replay_input() {
+    using bw::require;
+    const auto id=bw_open(1,320,180,19);
+    require(id!=0,"rewind window failed");
+    try {
+        require(std::string(SDL_GetCurrentAudioDriver())=="dummy","expected silent driver");
+        BwInput state{};
+        BwStatus status{};
+        require(!bw_poll(id,&state),"initial poll");
+        const uint64_t bit=1ull<<SDL_SCANCODE_W;
+        SDL_Event press{};
+        press.type=SDL_KEYDOWN;
+        press.key.keysym.scancode=SDL_SCANCODE_W;
+        require(SDL_PushEvent(&press)==1 && !bw_poll(id,&state) && (state.held.keys[0]&bit),"no key");
+        SDL_Event motion{};
+        motion.type=SDL_MOUSEMOTION;
+        motion.motion.xrel=13;
+        require(SDL_PushEvent(&motion)==1,"no motion");
+        const std::vector<float> block(96000);
+        require(!bw_queue(id,block.data(),block.size()) && !bw_status(id,&status) && status.queued_frames>0,
+                "nothing queued");
+        require(bw_rewind(id)!=0 && !bw_status(id,&status) && status.queued_frames>0,
+                "unsealed rewind changed queue");
+        require(!bw_seal_assets(id) && !bw_rewind(id) && !bw_status(id,&status) && !status.queued_frames,
+                "queued frames survived rewind");
+        require(!bw_poll(id,&state) && !state.dx &&
+                !((state.held.keys[0]|state.pressed.keys[0]|state.released.keys[0])&bit),
+                "motion or key survived rewind");
+        require(SDL_PushEvent(&press)==1 && !bw_poll(id,&state) && (state.pressed.keys[0]&bit),"key recovery");
+        require(!bw_close(id),"close rewind window");
+    } catch(...) {
+        bw_close(id);
+        throw;
+    }
+    std::cout<<"rewind input + queued audio passed\n";
+}
+
 int main() {
     try {
+        replay_input();
         for(int i=0;i<2;++i) {
             bw::Platform p;
             p.start(320,180,16);

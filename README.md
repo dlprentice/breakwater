@@ -2,16 +2,31 @@
 
 Breakwater is a small 3D game engine for native [Blood](https://github.com/anomalyco/blood) programs. A caller owns the world, the clock and the meaning of input. Breakwater renders that world, reports what a pixel hit, mixes stereo sound and talks to the display and controllers.
 
-**0.1.0-preview.4 · ABI 1 · Linux x86-64**. This is an early development build. The renderer uses desktop OpenGL 4.5. The examples run without a window, editor, game assets, online account or model service. The first scene is made entirely of triangles.
+**0.1.0-preview.5 · ABI 1 · Linux x86-64**. This is an early development build. The renderer uses desktop OpenGL 4.5. The examples run without a window, editor, game assets, online account or model service. The first scene is made entirely of triangles.
 
 [Build your own caller](CLIENT.md) · [First scene](first/main.blood) · [Record and replay](tools/director/README.md) · [Public API](breakwater/engine.blood) · [Moving water](examples/cove/README.md)
+
+## In this preview
+
+Try the [harbour signal](examples/cove/README.md#signal-over-the-harbour).
+A Blood program builds two skies, moves a light across the pier and
+checks the splash against the sound clock. The ordinary renderer keeps
+its original defaults. Use the complete matching SDK for the new calls.
+
+| For this task | Start here |
+| --- | --- |
+| Blend directional panoramas and vary distance haze | [Sky and haze](docs/WEATHER.md) |
+| Draw smoke, sparks or spray without covering the physical pick | [World particles](docs/PARTICLES.md) |
+| Add local wave rings to open water | [Contact rings](examples/cove/README.md#local-contact-rings) |
+| Reuse static meshes and audio across a replay | [Seal and rewind](CLIENT.md#replay-without-reloading) |
+| Send the final frame directly to an encoder | [RGBA capture](docs/STREAM.md) |
 
 ## Set up a development workspace
 
 For a complete development environment, including [Baku dev-117](https://github.com/anomalyco/baku/tree/712cdaf399f969a4a1236fa31b5181d15f86d53c), start in the source root with Bash. Choose a location outside **every Git checkout**. When the workspace itself is a repository, put the toolchain under a separate directory such as your home. Blood rejects caches inside a checkout. The script creates the final directory. Use a short absolute path with an existing parent. Do not use spaces or a colon. Keep different installations separate. Use at most 62 characters for the resolved path. Allow 3–5 GiB for the workspace, including temporary downloads.
 
 ```sh
-work="$HOME/bw4"
+work="$HOME/bw5"
 tools/setup "$work" --debian
 tools/setup "$work" --check
 source "$work/env.sh"
@@ -63,7 +78,7 @@ The build checks the native device, generates the SDK in `$work/out/sdk`, runs B
 | [Moving launch](examples/cove/README.md) | Inspect a reflected shore, rotate a boat, pick through an opening and verify the result across a reset. |
 | [Native tests](tests/device.cpp) | Check colour multiplication, mirrored geometry, rejected revisions, picking, light and overlay behaviour. |
 
-Blood implements the client API, scene ownership, input accumulation, sample clock and mixing. [Native code](native/bw.h) handles graphics, platform calls and asset decoding. [Shaders](shaders) are embedded at build time. This preview supports perspective views, rigid opaque meshes, embedded PNG materials, sun and local shadows, one optional horizontal water pass, edge filtering and indexed colour overlays. Skinned animation, transparent surfaces, orthographic cameras and other operating systems are outside this preview.
+Blood implements the client API, scene ownership, input accumulation, sample clock and mixing. [Native code](native/bw.h) handles graphics, platform calls and asset decoding. [Shaders](shaders) are embedded at build time. This preview supports perspective views, rigid opaque meshes, embedded PNG materials, sun and local shadows, one optional horizontal water pass, edge filtering and indexed colour overlays. Skinned animation, general transparent meshes, orthographic cameras and other operating systems are outside this preview.
 
 ## Optional Baku panel
 
@@ -81,6 +96,26 @@ cmp "$work/panel/panel-0.png" "$work/panel/panel-120.png"
 The checked route uses two views of one simulation. It rejects an invalid replacement at tick 74, accepts revision 2 at 75, detaches the lid at 90 and restores the original scene at 120.
 
 Copy `viewer`, `panel.glb` and `revision.glb` to a fresh directory for each further offscreen run. The player refuses to overwrite a PNG. For NVIDIA offscreen, omit `--check` and unset `LIBGL_ALWAYS_SOFTWARE`. For an interactive NVIDIA desktop, run `./viewer --live` in the asset directory. Space or click opens the lid, D detaches, V replaces, R resets and Escape exits.
+
+## Check an authoring change
+
+Use the panel shell above with a fresh short path and Baku on PATH. An
+optional comparison runs two source edits in fresh processes and then in
+a retained authoring session. Compare the evaluated parts rather than file
+order. These commands exercise development tools only.
+
+```sh
+edits=$(mktemp -d)
+python3 tools/author-panel.py "$edits/fresh" --exercise --edits 2
+python3 tools/author-panel.py "$edits/live" --exercise --edits 2 --reuse-source-session
+python3 tools/compare-edits.py "$edits/fresh" "$edits/live" 2
+python3 tests/author-edits.py "$edits/fresh" "$edits/live" 2
+```
+
+The comparison checks the plate roughness, handle radius and span, both
+end rings, neighbouring parts, source and export receipts. A retained
+session can take longer for a series of source changes. Measure a typical
+edit in your own project before choosing a workflow.
 
 ## Licence and dependencies
 

@@ -1,0 +1,70 @@
+namespace cove
+
+// Bake a pair of linear dusk panoramas from one periodic table. The lookup
+// crosses the image seam in world directions. No sky mesh or image files.
+priv fn noise(grid:[f32],x:f32,z:f32) -> f32 {
+    let i=x.to_u64()
+    let j=z.to_u64()
+    let a=ramp(x-i.to_f32())
+    let b=ramp(z-j.to_f32())
+    let left=i%256
+    let right=(i+1)%256
+    let top=(j%256)*256
+    let bottom=((j+1)%256)*256
+    let lo=grid[top+left]*(1.0-a)+grid[top+right]*a
+    let hi=grid[bottom+left]*(1.0-a)+grid[bottom+right]*a
+    lo*(1.0-b)+hi*b
+}
+
+priv fn sky(grid:[f32],wind:f32) -> Vec<breakwater.V3> {
+    let out:Vec<breakwater.V3>=Vec.with_capacity(1024*512)
+    let glow=v(-0.19,0.145,-0.971)
+    for j in 0..512 {
+        let altitude=(255.5-j.to_f32())*0.006135923
+        let y=altitude.sin()
+        let radial=altitude.cos()
+        let low=(-y.abs()*4.2).exp()
+        for i in 0..1024 {
+            let a=(i.to_f32()-511.5)*0.006135923
+            let d=v(radial*a.sin(),y,-radial*a.cos())
+            let axis=std.f32.max(0.0,1.0-glow.dot(d))
+            let light=(-axis*8.0).exp()
+            let edge=ramp(y*18.0)
+            let air=v(0.024,0.049,0.135).plus(v(0.30,0.255,0.246).times(low))
+                .plus(v(1.32,0.53,0.214).times(light*low))
+            if y<=0.0 {
+                out.push(air.times((-8.0*y.abs()).exp()))
+                continue
+            }
+            // Look up a tilted sheet with smaller billows on its leading edge.
+            let distance=2.2/(0.11+y)
+            let x=d.x*distance+wind
+            let z=d.z*distance*0.69
+            let weight=0.54
+            let clouds=0.0
+            for k in 0..7 {
+                clouds+=weight*noise(grid,4096.0+x,4096.0+z)
+                let next=1.68*x-1.21*z
+                z=1.21*x+1.68*z
+                x=next
+                weight*=0.48
+            }
+            let opacity=ramp((clouds-0.31)*3.55)*edge
+            let fringe=ramp((clouds-0.30)*6.4)*ramp((0.61-clouds)*7.4)
+            let scatter=v(0.051,0.073,0.125).times(1.7-clouds)
+                .plus(v(0.61,0.35,0.206).times(fringe*light))
+            out.push(air.times(1.0-opacity).plus(scatter.times(opacity)))
+        }
+    }
+    out
+}
+
+priv fn install_sky(mut e:breakwater.Engine) needs {breakwater.Device} fails {breakwater.Fault} {
+    let grid=random_table(817)
+    let dusk=sky(grid,0.0)
+    e.sky_image(1024,512,dusk)?
+    let later=sky(grid,0.18)
+    e.sky_next(1024,512,later)?
+    e.haze(breakwater.Haze {color:v(0.151,0.201,0.342),base_height:2.65,
+        start_distance:9.4,falloff:0.017,sun_glow:0.0})?
+}

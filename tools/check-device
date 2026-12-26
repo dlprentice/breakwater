@@ -19,6 +19,8 @@ case "$mode" in
         "$bin/lamps"
         "$bin/water"
         "$bin/filter"
+        "$bin/sky"
+        "$bin/particles"
         (cd quality && "$bin/device" --quality)
         (cd smooth && "$bin/device" --smooth)
         ;;
@@ -28,6 +30,8 @@ case "$mode" in
         "$bin/lamps" --software
         "$bin/water" --software
         "$bin/filter" --software
+        "$bin/sky" --software
+        "$bin/particles" --software
         "$bin/device" --software
         (cd quality && "$bin/device" --software --quality)
         (cd smooth && "$bin/device" --software --smooth)

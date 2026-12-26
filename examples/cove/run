@@ -2,7 +2,7 @@
 # Run from the Breakwater source root. Keep generation, linking and output separate.
 set -euo pipefail
 unset CDPATH DISPLAY WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE
-usage="examples/cove/run NEW_DIR device|kit|sdk PATH [--track | [--launch [--check] | --opaque] --film --quality]"
+usage="examples/cove/run NEW_DIR device|kit|sdk PATH [--track | [--launch|--signal [--check] | --opaque] --film --quality] (sdk for normal builds, kit for a separate check.py package)"
 (( $# >= 3 )) || { echo "$usage" >&2; exit 2; }
 out=$(realpath -m -- "$1")
 tools/check-output "$out" "$PWD"
@@ -11,24 +11,34 @@ src=$(realpath "$3")
 shift 3
 track=0
 launch=0
+signal=0
+film=0
 software=0
 args=()
 for flag in "$@"; do
     case "$flag" in
         --track) track=1 ;;
         --launch) launch=1 ;;
+        --signal) signal=1 ;;
         --check) software=1 ;;
+        --film) film=1 ;;
         --opaque|--film|--quality) args+=("$flag") ;;
         *) echo "$usage" >&2; exit 2 ;;
     esac
 done
-if ((track && (launch || ${#args[@]}))); then echo "$usage" >&2; exit 2; fi
+if ((signal && launch)); then echo "$usage" >&2; exit 2; fi
+if ((film && !signal)); then args+=(--film); fi
+if ((film && signal)); then
+    command -v ffmpeg >/dev/null
+    command -v ffprobe >/dev/null
+fi
+if ((track && (signal || launch || ${#args[@]}))); then echo "$usage" >&2; exit 2; fi
 if ((software)); then
-    ((launch)) || { echo "--check requires --launch" >&2; exit 2; }
+    ((launch || signal)) || { echo "--check requires --launch or --signal" >&2; exit 2; }
     export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless
     args+=(--check)
 fi
-if ((launch)) && [[ " ${args[*]} " == *" --opaque "* ]]; then
+if ((launch || signal)) && [[ " ${args[*]} " == *" --opaque "* ]]; then
     echo "$usage" >&2
     exit 2
 fi
@@ -47,14 +57,18 @@ case "$mode" in
         fi
         cp -r "$src/breakwater" "$client/"
         read -r version < "$src/VERSION"
-        if [[ "$version" == breakwater-0.1.0-preview.4 ]]; then
+        if ((signal)) && [[ "$version" != breakwater-0.1.0-preview.5 ]]; then
+            echo "--signal requires preview 5" >&2
+            exit 2
+        fi
+        if [[ "$version" == breakwater-0.1.0-preview.[45] ]]; then
             cp "$input/water.blood" "$client/cove/pass.blood"
         elif [[ "$version" == breakwater-0.1.0-preview.3 ]]; then
             ((track==0 && launch==0)) || { echo "water requires preview 4 or later" >&2; exit 2; }
             cp "$input/control.blood" "$client/cove/pass.blood"
             args+=(--opaque)
         else
-            echo "expected preview 3 control or preview 4 SDK" >&2
+            echo "expected preview 3 control or preview 4/5 SDK" >&2
             exit 2
         fi
         ;;
@@ -69,7 +83,11 @@ case "$mode" in
 esac
 printf '%s\n' 'Workspace { members: ["breakwater","cove"] }' > "$client/workspace.blood"
 cp "$input/client"/{package,scene}.blood "$client/cove/"
-if ((track)); then
+if ((launch || signal)); then cp "$input/hull.blood" "$client/cove/"; fi
+if ((signal)); then
+    cp "$input"/{dusk,flare}.blood "$client/cove/"
+    cp "$input/signal.blood" "$client/cove/main.blood"
+elif ((track)); then
     cp "$input/track.blood" "$client/cove/main.blood"
 elif ((launch)); then
     cp "$input/launch.blood" "$client/cove/main.blood"
@@ -78,7 +96,7 @@ else
 fi
 cp "$input/author/shore.blood" "$out/scene/"
 params=()
-if ((launch)); then params=(-- deep=true); fi
+if ((launch || signal)); then params=(-- deep=true); fi
 ba run "$out/scene/shore.blood" --out "$out/run/scene.glb" "${params[@]}" > "$out/author.json"
 (
     cd "$client"
@@ -89,13 +107,33 @@ ba run "$out/scene/shore.blood" --out "$out/run/scene.glb" "${params[@]}" > "$ou
 script="$PWD/$input/measure.py"
 cd "$out/run"
 sha256sum cove scene.glb
-./cove "${args[@]}" | tee result.log
+if ((signal && film)); then
+    size=1920x1080
+    if ((software)); then size=320x180; fi
+    ./cove "${args[@]}" --rgba 2>result.log |
+        ffmpeg -v error -nostdin -n -f rawvideo -pixel_format rgba -video_size "$size" -framerate 30 \
+          -i - -an -c:v libx264 -threads 2 -preset veryfast -crf 15 -pix_fmt yuv420p -movflags +faststart signal.mp4
+    cat result.log
+    probe=$(ffprobe -v error -select_streams v:0 -count_frames \
+        -show_entries stream=width,height,avg_frame_rate,nb_read_frames -of csv=p=0 signal.mp4)
+    [[ "$probe" == "${size/x/,},30/1,210" ]] || { echo "unexpected film $probe" >&2; exit 1; }
+else
+    ./cove "${args[@]}" | tee result.log
+fi
 if ((software)); then
     grep -Fq 'llvmpipe' result.log
 else
     grep -Fq 'Device NVIDIA Corporation' result.log
 fi
-if ((track)); then
+if ((signal)); then
+    cmp view-165.png view-210.png
+    cmp plain-165.png plain-210.png
+    status=0
+    cmp -s view-69.png plain-69.png || status=$?
+    ((status==1)) || { echo "expected a visible signal at tick 69" >&2; exit 1; }
+    grep -Fxq 'PASS impact at 211200, rewind to 264000' result.log
+    sha256sum {plain,view}-{0,36,69,108,132,138,165,209,210}.png
+elif ((track)); then
     python3 "$script"
 else
     cmp view-0.png view-120.png

@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import statistics
@@ -15,7 +16,42 @@ def require(condition, explanation):
         raise ValueError(explanation)
 
 
-def inspect(path):
+PAINT = {"Lid.Plate", "Lid.Recess", "Cover.Panel"}
+
+
+def edit_source(original, edit):
+    """Exactly two source changes per trial. Never silently repeat a baseline."""
+    replacements = (
+        ('arg_f32("rough",0.335)', f'arg_f32("rough",{0.36+edit/1000:.5f})'),
+        ('0.033,0.42)?', f'{0.034+edit/10000:.5f},0.42)?'),
+    )
+    for token, change in replacements:
+        require(original.count(token) == 1, f"edit {edit}: expected one {token!r}")
+        original = original.replace(token, change)
+    return original
+
+
+def check_handle(positions, edit):
+    """Check the authored cylinder from the vertices, ignoring cached GLB bounds."""
+    radius = 0.034 + edit / 10000
+    limit = 2e-6  # metres
+    require(positions and all(math.isfinite(c) for p in positions for c in p),
+            f"edit {edit}: missing or nonfinite Lid.Handle vertices")
+    for y in (0.89, 1.31):
+        ring = [p for p in positions if abs(p[1]-y) <= limit]
+        require(ring, f"edit {edit}: missing Lid.Handle ring at {y:.2f} m")
+        for axis, centre in ((0, 0.561), (2, 0.25)):
+            coords = [p[axis] for p in ring]
+            require(abs(min(coords)-(centre-radius)) <= limit and abs(max(coords)-(centre+radius)) <= limit
+                    and abs(max(coords)-min(coords)-2*radius) <= limit,
+                    f"edit {edit}: Lid.Handle {'XZ'[axis//2]} span expected {2*radius:.6f} m")
+    for x, y, z in positions:
+        r = math.hypot(x-0.561, z-0.25)
+        require(abs(r-radius) <= limit and abs(abs(y-1.10)-0.21) <= limit,
+                f"edit {edit}: unexpected Lid.Handle vertex")
+
+
+def inspect(path, edit=None, original=None):
     """Compare named evaluated parts independent of node order and buffer offsets."""
     blob = path.read_bytes()
     magic, version, size, length, kind = struct.unpack_from("<4sIII4s", blob)
@@ -28,6 +64,11 @@ def inspect(path):
         require(name not in parts and set(node) == {"name", "mesh"}, f"unexpected node {name}")
         [primitive] = meta["meshes"][node["mesh"]]["primitives"]
         material = meta["materials"][primitive["material"]]
+        if edit is not None and name in PAINT:
+            rough = material.get("pbrMetallicRoughness", {}).get("roughnessFactor", 1.0)
+            expected = 0.36 + edit / 1000
+            require(material.get("name") == "DeepTeal" and abs(rough-expected) <= 1e-6,
+                    f"edit {edit}: {name} expected DeepTeal roughness {expected:.6f}, got {rough}")
         digest = hashlib.sha256(json.dumps(material, sort_keys=True).encode())
         attrs = primitive["attributes"]
         require(set(attrs) >= {"NORMAL", "POSITION", "TEXCOORD_0"}, f"missing attributes for {name}")
@@ -37,11 +78,21 @@ def inspect(path):
             require("byteStride" not in v and not a.get("byteOffset", 0), "expected flat fixture")
             start = v.get("byteOffset", 0)
             digest.update(f"{key}:{a['componentType']}:{a['type']}:{a['count']}".encode())
-            digest.update(data[start:start+v["byteLength"]])
+            chunk = data[start:start+v["byteLength"]]
+            if edit is not None and name == "Lid.Handle" and key == "POSITION":
+                require(a["componentType"] == 5126 and a["type"] == "VEC3" and "sparse" not in a
+                        and len(chunk) == v["byteLength"] == 12*a["count"],
+                        f"edit {edit}: expected packed Lid.Handle points")
+                check_handle(list(struct.iter_unpack("<3f", chunk)), edit)
+            digest.update(chunk)
         parts[name] = digest.hexdigest()
     lens = next(m for m in meta["materials"] if m["name"] == "Heat")
     require(lens["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"] == 6,
             "missing emission strength")
+    if edit is not None:
+        require(original is not None and parts.keys() == original.keys(), f"edit {edit}: changed part set")
+        changed = {key for key in original if parts[key] != original[key]}
+        require(changed == PAINT | {"Lid.Handle"}, f"edit {edit}: unexpected parts {sorted(changed)}")
     return parts
 
 
@@ -68,7 +119,7 @@ def main():
     live = ["--session", session] if args.exercise else []
     pid = None
 
-    def export(name, *arguments, src=base, expect_error=False, fresh=False):
+    def export(name, *arguments, src=base, expect_error=False, fresh=False, edit=None):
         nonlocal pid
         out = dest/(name+".glb")
         cmd = [host, "run", str(src), *([] if fresh else live), "--out", str(out), "--", *arguments]
@@ -98,7 +149,7 @@ def main():
                 status = Path(f"/proc/{pid}/status")
                 if status.exists():
                     rss = int(status.read_text().split("VmRSS:", 1)[1].split()[0])
-        parts = inspect(out)
+        parts = inspect(out, edit, first if edit is not None else None)
         row = dict(edit=name, parts=len(parts), wall_ms=round(elapsed, 3), rss_kib=rss,
                    host="session" if live and not fresh else "fresh",
                    cache_hit=reply["blood"]["cache_hit"],
@@ -130,11 +181,8 @@ def main():
             for i in range(args.edits):
                 src = dest/str(i)/"panel.blood"
                 src.parent.mkdir()
-                changed = original.replace('arg_f32("rough",0.335)', f'arg_f32("rough",{0.36+i/1000:.5f})')
-                src.write_text(changed.replace("0.033,0.42)?",f"{0.034+i/10000:.5f},0.42)?"))
-                edit = export(f"edit{i:03}", src=src, fresh=not args.reuse_source_session)
-                require(edit["Lid.Plate"] != first["Lid.Plate"], "compiled edit missing")
-                require(edit["Lid.Handle"] != first["Lid.Handle"], "dimension edit missing")
+                src.write_text(edit_source(original, i))
+                export(f"edit{i:03}", src=src, fresh=not args.reuse_source_session, edit=i)
             require(first == export("restore"), "restore differs")
     finally:
         if live:

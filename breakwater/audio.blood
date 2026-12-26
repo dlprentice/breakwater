@@ -74,6 +74,9 @@ priv struct Clip {
 
 pub struct Mixer {
     priv time: u64 = 0
+    priv bank_device: u64 = 0
+    priv bank_epoch: u64 = 0
+    priv retained: u64 = 0
     priv clips: Vec<Clip> = []
     priv voices: Vec<Voice> = []
     priv events: Vec<Event> = []
@@ -255,12 +258,31 @@ pub fn Mixer.mix(mut m: Mixer, frames: u32, listener: Listener) -> Vec<f32> fail
     result
 }
 
-pub fn Mixer.reset(mut m: Mixer) {
+// Compare the bank owner and generation before changing either the scene or
+// the mixer. A fresh mixer could assign the same clip numbers to different data.
+priv fn seal_clips(mut m: Mixer, device: u64, epoch: u64) {
+    m.bank_device = device
+    m.bank_epoch = epoch
+    m.retained = m.clips.len()
+}
+
+priv fn has_clip_bank(m: Mixer, device: u64, epoch: u64) -> bool {
+    m.bank_device == device && m.bank_epoch == epoch && m.retained <= m.clips.len()
+}
+
+priv fn rewind_clips(mut m: Mixer) {
     m.time = 0
-    m.clips.clear()
+    m.clips.truncate(m.retained)
     m.events.clear()
     m.voices.clear()
     m.head = 0
+}
+
+pub fn Mixer.reset(mut m: Mixer) {
+    m.bank_device = 0
+    m.bank_epoch = 0
+    m.retained = 0
+    rewind_clips(mut m)
 }
 
 /// PCM16 little endian. Mix in floating point, clamp once at the output boundary.

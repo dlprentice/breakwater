@@ -22,10 +22,26 @@ priv fn check_panel(flags:u32) -> breakwater.Engine
     let front = e.pick(320,180)?
     assert front.instance == 102
     e.capture("closed.png")?
+    let pixels: Vec<u8> = Vec.filled(640*360*4,0)
+    let short: Vec<u8> = Vec.filled(3,123)
+    let rejected = false
+    e.pixels(mut short) catch {
+        breakwater.Fault {code,operation,..} => { rejected = code == 20 && operation == "pixels" }
+    }
+    assert rejected && short[0] == 123
+    e.pixels(mut pixels)?
+    let closed = pixels.clone()
     e.detach(102)?
+    rejected = false
+    e.pixels(mut pixels) catch {
+        breakwater.Fault {code,operation,..} => { rejected = code == 9 && operation == "pixels" }
+    }
+    assert rejected && pixels == closed
     e.draw(view)?
     assert e.pick(320,180)?.instance == 104 && e.audio.now() == 0
     e.capture("detached.png")?
+    e.pixels(mut pixels)?
+    assert pixels != closed && e.audio.now() == 0
     let samples = e.audio.mix(1600,breakwater.Listener { position:eye })?
     assert samples.len() == 3200 && samples[800] > 0.17 && samples[800] == samples[801]
     for i in 0..samples.len() {

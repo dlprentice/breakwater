@@ -1,30 +1,5 @@
 namespace cove
 
-// The Baku launch has 25 sloped stations on each side. Intersect the
-// mid-plank lines with the actual water level after pitch, roll and yaw.
-// This prescribed route keeps every station straddling the water.
-// Use the same unit quaternion for Pose.point and the rendered hull.
-priv fn section(t:f32, side:f32, y:f32) -> breakwater.V3 {
-    let scale=1.0+0.285*y
-    v(1.90*t*scale,y,side*(0.085+(1.0-t*t)*(0.704-0.069*t))*scale)
-}
-
-priv fn waterline(pose:breakwater.Pose,level:f32) -> Vec<breakwater.WaterCorner> {
-    let points:Vec<breakwater.WaterCorner> = []
-    for j in 0..2 {
-        let side=j.to_f32()*2.0-1.0
-        for i in 0..25 {
-            let t=side*(i.to_f32()/12.0-1.0)
-            let a=pose.point(section(t,side,-0.284))
-            let b=pose.point(section(t,side,0.274))
-            assert a.y<level && b.y>level
-            let point=a.plus(b.minus(a).times((level-a.y)/(b.y-a.y)))
-            points.push(breakwater.WaterCorner {point,group:104})
-        }
-    }
-    points
-}
-
 priv fn probe(mut e:breakwater.Engine, view:breakwater.View, water:breakwater.Water,
               dry:[breakwater.WaterCorner], pivot:breakwater.V3,tick:u32,divisor:u32)
         needs { breakwater.Device,std.sys.Stdio } fails { breakwater.Fault,std.sys.IoError } {

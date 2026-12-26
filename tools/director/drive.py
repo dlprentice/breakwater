@@ -14,6 +14,7 @@ import re
 import select
 import shutil
 import subprocess
+import struct
 import sys
 from tempfile import TemporaryDirectory
 import time
@@ -250,8 +251,77 @@ class Child(Peer):
         self.apply({"op":"restore","state":encode(state).decode()})
         require(digest(self.snapshot())==digest(state),"restore_changed_state")
 
+class PanelMaterials:
+    """Neutral panel adapter. An index is local to one original GLB."""
+    groups = {101:(1,"Frame."),102:(2,"Lid."),103:(3,"Cover."),104:(4,"Marker.")}
+
+    def __init__(self,folder,assets):
+        self.slots={}
+        self.assets=assets
+        for name in ("panel.glb","revision.glb"):
+            require(name in assets, "bad_asset_list", name)
+            data=(folder/name).read_bytes()
+            require(hashlib.sha256(data).hexdigest()==assets[name] and len(data)>=20,
+                    "changed_renderer_inputs",name)
+            magic,version,total,length,kind=struct.unpack_from("<4sIII4s",data)
+            require((magic,version,total,kind)==(b"glTF",2,len(data),b"JSON")
+                    and 0<length<=total-20,"bad_panel_glb",name)
+            glb=decode(data[20:20+length])
+            try:
+                for key,prefix in self.groups.values():
+                    if name=="revision.glb" and key!=2:
+                        continue
+                    slots={}
+                    for node in glb["nodes"]:
+                        if not node["name"].startswith(prefix):
+                            continue
+                        index=node["mesh"]
+                        require(integer(index,0,len(glb["meshes"])-1),"bad_panel_mesh",name)
+                        for primitive in glb["meshes"][index]["primitives"]:
+                            i=primitive["material"]
+                            require(integer(i,0,len(glb["materials"])-1),"bad_panel_slot",name)
+                            title=glb["materials"][i]["name"]
+                            require(type(title) is str and title,"bad_panel_material",name)
+                            slots[i+1]=title
+                    require(slots,"missing_panel_group",prefix)
+                    self.slots[name,key]=slots
+            except (TypeError,KeyError,AttributeError,IndexError) as exc:
+                raise Problem("bad_panel_glb",name) from exc
+
+    def identify(self,view,row):
+        # The simulation tracks the lid. A pick can hit the original marker
+        # through a different lid revision, even at the very same screen point.
+        hit=row["hit"]
+        asset,rev,source=row.get("hit_asset"),row.get("hit_revision"),row.get("hit_source")
+        require(integer(asset,0,4) and integer(rev,0,2),"wrong_render_receipt",row)
+        if not hit:
+            require((asset,rev,source,row["material"],row["depth"])==(0,0,"",0,0),
+                    "wrong_render_receipt",row)
+            return None
+        require(hit in self.groups and (hit!=102 or view.get("attached") is True),
+                "wrong_render_receipt",row)
+        expected,prefix=self.groups[hit]
+        version=view.get("revision") if expected==2 else 1
+        name="revision.glb" if expected==2 and version==2 else "panel.glb"
+        materials=self.slots[name,expected]
+        require((asset,rev,source)==(expected,version,name) and row["depth"]>0
+                and row["material"] in materials,"wrong_render_receipt",row)
+        return dict(asset=asset,revision=rev,source=name,sha256=self.assets[name],prefix=prefix,
+                    slot=row["material"],material=materials[row["material"]])
+
+
 class Camera(Peer):
     """Optional persistent drawing client, fed the current observation on demand."""
+    @staticmethod
+    def panel_profile(info):
+        # The camera's result can change without changing simulation checkpoints.
+        if (info["name"],info["version"])!=("panel",1):
+            return False
+        require(integer(info.get("hit_schema"),2,2),"incompatible_panel_camera",
+                {"expected_hit_schema":2,"received":info.get("hit_schema"),
+                 "action":"Rebuild camera.blood from the same Director source as drive.py."})
+        return True
+
     @classmethod
     def stage(cls,tmp,exe,names):
         # Load only the declared files from this frozen copy. Hashing the live
@@ -281,11 +351,15 @@ class Camera(Peer):
                 integer(self.info.get("width"),1,16384) and integer(self.info.get("height"),1,16384)
                 and type(self.info.get("device")) is str and self.info["device"]
                 and isinstance(self.info.get("inputs"),list), "bad_renderer")
+        panel=self.panel_profile(self.info)
         self.assets={}
         for filename in self.info["inputs"]:
             require(isinstance(filename,str) and filename and filename==Path(filename).name and
                     filename not in self.assets, "bad_asset")
             self.assets[filename]=fingerprint(self.exe.path.parent/filename)
+        self.panel=None
+        if panel:
+            self.panel=PanelMaterials(self.exe.path.parent,self.assets)
 
     def draw(self,worker,cmd,path,serial):
         frame=worker.view
@@ -308,6 +382,8 @@ class Camera(Peer):
                 and integer(response.get("material"),0,2**32-1)
                 and type(response.get("depth")) in (int,float) and 0<=response["depth"]<=1,
                 "wrong_render_receipt",response)
+        if self.panel:
+            selection=self.panel.identify(frame["view"],response)
         require(path.is_file(),"missing_picture",str(path))
         try:
             from PIL import Image as Png
@@ -324,6 +400,8 @@ class Camera(Peer):
             raise Problem("invalid_picture",str(exc)) from exc
         proof=dict(frame=frame,image=str(path),sha256=fingerprint(path),camera=self.info,
                    renderer=self.build,assets=self.assets,receipt=response)
+        if self.panel:
+            proof["selection"]=selection
         require("hit" not in cmd or response["hit"]==cmd["hit"],"unexpected_pick",proof)
         return proof
 

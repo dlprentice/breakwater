@@ -103,6 +103,17 @@ int32_t bw_clear(uint64_t id) {
     });
 }
 
+int32_t bw_seal_assets(uint64_t id) {
+    return call(id,[](auto& owner) { owner.renderer.seal_assets(); });
+}
+
+int32_t bw_rewind(uint64_t id) {
+    return call(id,[](auto& owner) {
+        owner.renderer.rewind();
+        owner.platform.reset();
+    });
+}
+
 int32_t bw_glb(uint64_t id,uint64_t asset,const uint8_t* bytes,size_t n,const uint8_t* key,size_t size) {
     return call(id,[&](auto& owner) {
         owner.renderer.replace(asset,bw::load_glb(slice(bytes,n),text(key,size)));
@@ -132,10 +143,50 @@ int32_t bw_overlay(uint64_t id,const BwOverlay* vertices,size_t n,const uint32_t
     return call(id,[&](auto& owner) { owner.renderer.overlay(slice(vertices,n),slice(indices,count)); });
 }
 
+int32_t bw_ripples(uint64_t id,const BwRipple* items,size_t count) {
+    return call(id,[&](auto& owner) {
+        require(count<=bw::ripple_limit,"expected at most 16 water rings");
+        owner.renderer.ripples(slice(items,count));
+    });
+}
+
+int32_t bw_particles(uint64_t id,const BwParticle* items,size_t count) {
+    return call(id,[&](auto& owner) {
+        require(count<=bw::particle_limit,"expected at most 8192 particles");
+        owner.renderer.particles(slice(items,count));
+    });
+}
+
 int32_t bw_lights(uint64_t id,const BwLamp* lights,size_t count) {
     return call(id,[&](auto& owner) {
         require(count<=16,"expected at most 16 lamps");
         owner.renderer.lights(slice(lights,count));
+    });
+}
+
+int32_t bw_sky_image(uint64_t id,uint32_t width,uint32_t height,const BwVec3* pixels,size_t count) {
+    return call(id,[&](auto& owner) {
+        owner.renderer.sky_image(width,height,slice(pixels,count),false);
+    });
+}
+
+int32_t bw_sky_next(uint64_t id,uint32_t width,uint32_t height,const BwVec3* pixels,size_t count) {
+    return call(id,[&](auto& owner) {
+        owner.renderer.sky_image(width,height,slice(pixels,count),true);
+    });
+}
+
+int32_t bw_haze(uint64_t id,const BwHaze* haze) {
+    return call(id,[&](auto& owner) {
+        require(haze,"expected haze settings");
+        owner.renderer.haze(*haze);
+    });
+}
+
+int32_t bw_sky_view(uint64_t id,const BwSkyView* settings) {
+    return call(id,[&](auto& owner) {
+        require(settings,"expected sky settings");
+        owner.renderer.sky_view(*settings);
     });
 }
 
@@ -175,6 +226,10 @@ int32_t bw_draw_water_masked(uint64_t id,const BwView* view,const BwInstance* it
 
 int32_t bw_capture(uint64_t id,const uint8_t* path,size_t n) {
     return call(id,[&](auto& owner) { owner.renderer.capture(text(path,n)); });
+}
+
+int32_t bw_pixels(uint64_t id,uint8_t* bytes,size_t count) {
+    return call(id,[&](auto& owner) { owner.renderer.pixels(bytes,count); });
 }
 
 int32_t bw_pick(uint64_t id,uint32_t x,uint32_t y,BwHit* result) {

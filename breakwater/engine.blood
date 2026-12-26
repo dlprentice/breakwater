@@ -4,6 +4,9 @@ namespace breakwater
 /// only for the duration of a call. Asset and instance IDs have separate namespaces.
 pub linear struct Engine {
     priv device: u64
+    priv epoch: u64 = 0
+    priv sealed: bool = false
+    priv retained: Map<u64,u64>
     priv revisions: Map<u64,u64>
     priv highest: Map<u64,u64>
     priv slots: Map<u64,u64>
@@ -19,7 +22,7 @@ pub fn open(width: u32, height: u32, flags: u32) -> Engine needs { Device } fail
     let clock = cadence(30,1)?
     let device = Device.open(ABI,width,height,flags)
     if device == 0 { fail diagnostic(2,"open",0) }
-    Engine { device, revisions:Map.new(), highest:Map.new(), slots:Map.new(), items:[],
+    Engine { device, retained:Map.new(), revisions:Map.new(), highest:Map.new(), slots:Map.new(), items:[],
              rendered:false, audio:mixer(), clock, input:Input {} }
 }
 
@@ -38,11 +41,14 @@ pub fn Engine.info(e: Engine) -> str needs { Device } fails { Fault } {
 pub fn Engine.count(e: Engine) -> u64 { e.items.len() }
 
 pub fn Engine.revision(e: Engine, asset: u64) -> u64 {
-    e.revisions.get(asset) ?? 0
+    e.revisions.get(asset) ?? (e.retained.get(asset) ?? 0)
 }
 
 priv fn Engine.accept(e: Engine, asset: u64, revision: u64) fails { Fault } {
     e.live()?
+    if (e.retained.get(asset) ?? 0) != 0 {
+        fail problem(4,"replace",asset,"sealed asset, reset to replace")
+    }
     if asset == 0 || revision <= (e.highest.get(asset) ?? 0) {
         fail problem(4,"replace",asset,"expected a nonzero ID and a newer revision")
     }
@@ -69,6 +75,7 @@ pub fn Engine.mesh(mut e: Engine, asset: u64, revision: u64, vertices: [Vertex],
 
 pub fn Engine.drop_asset(mut e: Engine, asset: u64) needs { Device } fails { Fault } {
     e.live()?
+    if (e.retained.get(asset) ?? 0) != 0 { fail problem(5,"drop",asset,"sealed asset, reset to drop") }
     for item in e.items {
         if item.asset == asset { fail problem(5,"drop",asset,"still in use") }
     }
@@ -115,11 +122,64 @@ pub fn Engine.overlay(mut e: Engine, vertices: [OverlayVertex], indices: [u32])
     e.rendered = false
 }
 
+/// Replace the current water rings. Up to 16, or [] to clear. Advance
+/// the radius and phase explicitly. Rewind and reset clear all rings.
+pub fn Engine.ripples(mut e: Engine, items: [Ripple]) needs { Device } fails { Fault } {
+    e.live()?
+    checked(Device.ripples(e.device,items),"ripples",0)?
+    e.rendered = false
+}
+
+/// Submit up to 8192 world particles. The list persists across views until
+/// replaced, cleared with [], rewound or reset. Physical picks stay opaque.
+pub fn Engine.particles(mut e: Engine, items: [Particle]) needs { Device } fails { Fault } {
+    e.live()?
+    checked(Device.particles(e.device,items),"particles",0)?
+    e.rendered = false
+}
+
 /// Replace the complete list of local lights. Up to 16 lamps, four with shadow=1.
 /// Passing an empty list clears it. View.point remains a separate unshadowed light.
 pub fn Engine.lights(mut e: Engine, lamps: [Lamp]) needs { Device } fails { Fault } {
     e.live()?
     checked(Device.lights(e.device,lamps),"lights",0)?
+    e.rendered = false
+}
+
+/// Set the haze colour, protected foreground distance and exponential height
+/// falloff. Haze { enabled:0 } restores automatic haze. This setting is
+/// independent of sky uploads, retained by seal_assets and cleared on reset.
+pub fn Engine.haze(mut e: Engine, settings:Haze) needs { Device } fails { Fault } {
+    e.live()?
+    checked(Device.haze(e.device,settings),"haze",0)?
+    e.rendered = false
+}
+
+/// Replace the panoramic sky for all views. Upload a 2:1 image up to 4096 by
+/// 2048 with linear RGB radiance, +Y at top, -Z at centre and +X at u=0.75.
+/// Installation resets SkyView and clears sky_next. A zero size with an empty slice clears it.
+/// A sealed bank restores the sky and its settings on rewind.
+pub fn Engine.sky_image(mut e: Engine, width:u32, height:u32, pixels:[V3])
+        needs { Device } fails { Fault } {
+    e.live()?
+    checked(Device.sky_image(e.device,width,height,pixels),"sky_image",0)?
+    e.rendered = false
+}
+
+/// Add a second map of the same size, or clear it with 0, 0, [].
+/// Returns to the first map with the same yaw, energy and sun disc.
+pub fn Engine.sky_next(mut e: Engine, width:u32, height:u32, pixels:[V3])
+        needs { Device } fails { Fault } {
+    e.live()?
+    checked(Device.sky_next(e.device,width,height,pixels),"sky_next",0)?
+    e.rendered = false
+}
+
+/// Change an installed sky without uploading its pixels. Direct light and
+/// the diffuse fill in View are independent of this setting.
+pub fn Engine.sky_view(mut e: Engine, view:SkyView) needs { Device } fails { Fault } {
+    e.live()?
+    checked(Device.sky_view(e.device,view),"sky_view",0)?
     e.rendered = false
 }
 
@@ -161,6 +221,16 @@ pub fn Engine.draw_water_masked(mut e: Engine, view: View, water: Water, dry: [W
     e.rendered = true
 }
 
+/// Read the completed display image, including overlays, without advancing time.
+/// Reuse a tightly packed width * height * 4 byte buffer. The first row is the
+/// top of the picture. Each pixel is sRGB red, green, blue, then linear alpha.
+/// Synchronous GPU readback. Only consume the buffer after success.
+pub fn Engine.pixels(e: Engine, mut out: [u8]) needs { Device } fails { Fault } {
+    e.live()?
+    if !e.rendered { fail problem(9,"pixels",0,"draw current scene first") }
+    checked(Device.pixels(e.device,mut out),"pixels",0)?
+}
+
 pub fn Engine.capture(e: Engine, path: str) needs { Device } fails { Fault } {
     e.live()?
     if !e.rendered { fail problem(9,"capture",0,"draw current scene first") }
@@ -196,7 +266,7 @@ pub fn Engine.queue(e: Engine, samples: [f32]) needs { Device } fails { Fault } 
     checked(Device.queue(e.device,samples),"audio",0)?
 }
 
-priv fn Engine.forget(mut e: Engine) {
+priv fn Engine.clear_scene(mut e: Engine) {
     e.revisions.clear()
     e.highest.clear()
     e.slots.clear()
@@ -204,13 +274,44 @@ priv fn Engine.forget(mut e: Engine) {
     e.rendered = false
     e.input = Input {}
     e.clock.reset()
-    e.audio.reset()
 }
 
+/// Keep the currently resident assets and clips across rewind. Call once after
+/// loading the immutable set. Append mutable assets and temporary clips later.
+/// This does not retain instances, voices, events, lights or input.
+pub fn Engine.seal_assets(mut e: Engine) needs { Device } fails { Fault } {
+    e.live()?
+    if e.sealed || e.epoch == std.u64.MAX {
+        fail problem(5,"seal_assets",0,"expected a new asset bank after reset")
+    }
+    checked(Device.seal_assets(e.device),"seal_assets",0)?
+    e.epoch += 1
+    e.sealed = true
+    e.retained = std.mem.replace(mut e.revisions,Map.new())
+    seal_clips(mut e.audio,e.device,e.epoch)
+}
+
+/// Start a clean encounter with the sealed registrations. Throw away all
+/// other IDs, revisions, cues and queued audio. The chosen clock rate stays.
+/// A standalone Mixer.reset or mixer replacement requires a full reset here.
+pub fn Engine.rewind(mut e: Engine) needs { Device } fails { Fault } {
+    e.live()?
+    if !e.sealed || !has_clip_bank(e.audio,e.device,e.epoch) {
+        fail problem(5,"rewind",0,"expected this engine's sealed assets and mixer")
+    }
+    checked(Device.rewind(e.device),"rewind",0)?
+    e.clear_scene()
+    rewind_clips(mut e.audio)
+}
+
+/// Release every registration, including any previously sealed bank.
 pub fn Engine.reset(mut e: Engine) needs { Device } fails { Fault } {
     e.live()?
     checked(Device.clear(e.device),"reset",0)?
-    e.forget()
+    e.sealed = false
+    e.retained.clear()
+    e.clear_scene()
+    e.audio.reset()
 }
 
 pub fn close(move e: Engine) needs { Device } fails { Fault } {

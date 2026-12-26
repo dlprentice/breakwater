@@ -1,0 +1,160 @@
+namespace cove
+
+// The pulse is an internal numerical marker. Nothing opens a speaker.
+priv fn restart(mut e:breakwater.Engine,clip:u64) needs {breakwater.Device} fails {breakwater.Fault} {
+    for id in [1u64,2u64,3u64] {
+        e.place(breakwater.Instance {id:100+id,asset:id})?
+    }
+    e.audio.start_stereo(211200,1,clip,1.0,false)?
+}
+
+priv fn advance(mut e:breakwater.Engine,tick:u32) fails {breakwater.Fault} {
+    assert e.audio.now()==tick.to_u64()*1600
+    let block=e.audio.mix(e.clock.next(),breakwater.Listener {position:v(0.0,1.6,4.8)})?
+    assert block.len()==3200
+    for i in 0u64..block.len() {
+        let impulse=if tick==132 && i==0 {0.125} else if tick==132 && i==1 {-0.25} else {0.0}
+        assert block[i]==impulse
+    }
+}
+
+priv fn note(raw:bool,msg:str) needs {std.sys.Stdio} fails {std.sys.IoError} {
+    if raw {std.sys.Stdio.write_err_bytes(msg)?} else {std.sys.Stdio.write_out(msg)?}
+}
+
+// Compare a small region around the projected emitter, not the whole
+// frame. Otherwise a distant ember could hide an absent splash.
+priv struct Target { x:u32, y:u32 }
+
+priv fn project(c:breakwater.Camera,p:breakwater.V3,w:u32,h:u32) -> Target {
+    let delta=c.target.minus(c.eye)
+    let forward=delta.times(1.0/delta.length())
+    let side=forward.cross(c.up)
+    let right=side.times(1.0/side.length())
+    let up=right.cross(forward)
+    let ray=p.minus(c.eye)
+    let a=c.vertical_fov*0.5
+    let f=h.to_f32()*0.5*a.cos()/(a.sin()*ray.dot(forward))
+    let x=0.5*w.to_f32()+f*ray.dot(right)
+    let y=0.5*h.to_f32()-f*ray.dot(up)
+    assert x>=0.0 && x<w.to_f32() && y>=0.0 && y<h.to_f32()
+    Target {x:x.to_u32(),y:y.to_u32()}
+}
+
+priv fn changed(before:[u8],after:[u8],p:Target,w:u32,h:u32) -> u32 {
+    let r=h/12
+    assert p.x>=r && p.y>=r && p.x+r<w && p.y+r<h
+    let count=0u32
+    for y in (p.y-r)..(p.y+r) {
+        for x in (p.x-r)..(p.x+r) {
+            let i=4*(y.to_u64()*w.to_u64()+x.to_u64())
+            if before[i]!=after[i] || before[i+1]!=after[i+1] || before[i+2]!=after[i+2] {
+                count+=1
+            }
+        }
+    }
+    count
+}
+
+priv fn coast(flags:u32,div:u32,raw:bool) -> breakwater.Engine
+        needs {breakwater.Device,std.sys.Fs,std.sys.Stdio} fails {breakwater.Fault,std.sys.IoError} {
+    let width=1920u32/div
+    let height=1080u32/div
+    let e=breakwater.open(width,height,flags)?
+    errdefer breakwater.abandon(move e)
+    note(raw,"Device ${e.info()?}\n")?
+    let image:Vec<u8>=Vec.filled(width.to_u64()*height.to_u64()*4,0)
+    let control:Vec<u8>=Vec.filled(image.len(),0)
+    let scene=std.sys.Fs.read("scene.glb")?
+    stage(mut e,scene)?
+    let pcm:Vec<f32>=[0.125,-0.25]
+    let clip=e.audio.stereo_clip(move pcm)?
+    install_sky(mut e)?
+    e.seal_assets()?
+    restart(mut e,clip)?
+    for tick in 0u32..211 {
+        // Replay to a moment inside the wake. The effect lists are computed
+        // from the tick, so no previous frame or particle spawn log is needed.
+        let f=if tick==210 {165u32} else {tick}
+        if tick==210 {
+            e.rewind()?
+            assert e.count()==0 && e.audio.now()==0
+            restart(mut e,clip)?
+            for j in 0u32..165 {advance(mut e,j)?}
+        }
+        let key=f==0 || f==36 || f==69 || f==108 || f==132 || f==138 || f==165 || f==209
+        if key || raw {
+            let seconds=f.to_f32()/30.0
+            let batch=field(seconds,true)
+            let rings=waves(f)
+            e.ripples(rings)?
+            let start=e.audio.now()
+            if key {
+                let camera=shot(mut e,f,[])?
+                let plain=e.pick(width/2,height/2)?
+                e.capture("plain-$tick.png")?
+                let witness=f==69 || f==138
+                let source=if f==69 {flare(2.3)} else {flare(4.4)}
+                let point=if witness {project(camera,source,width,height)} else {Target {x:width/2,y:height/2}}
+                let surface=e.pick(point.x,point.y)?
+                if witness {e.pixels(mut control)?}
+                let _=shot(mut e,f,batch)?
+                let hit=e.pick(width/2,height/2)?
+                assert hit.instance==plain.instance && hit.material==plain.material && hit.depth==plain.depth
+                let seen=e.pick(point.x,point.y)?
+                assert surface.instance==seen.instance && surface.depth==seen.depth && surface.material==seen.material
+                if witness {
+                    e.pixels(mut image)?
+                    let pixels=changed(control,image,point,width,height)
+                    assert pixels>0
+                    note(raw,"particle $tick pixel ${point.x} ${point.y} surface ${seen.instance} changed $pixels\n")?
+                }
+                if f==138 {
+                    let smoke=field(seconds,false)
+                    let _=shot(mut e,f,smoke)?
+                    e.pixels(mut control)?
+                    let spray=changed(control,image,point,width,height)
+                    assert spray>0
+                    note(raw,"spray $tick changed $spray\n")?
+                    e.ripples([])?
+                    let _=shot(mut e,f,batch)?
+                    e.pixels(mut control)?
+                    let pixels=changed(control,image,point,width,height)
+                    let fixed=e.pick(point.x,point.y)?
+                    assert pixels>0 && seen.instance==102 && fixed.instance==seen.instance && fixed.depth==seen.depth
+                    note(raw,"water $tick changed $pixels\n")?
+                    e.ripples(rings)?
+                    let _=shot(mut e,f,batch)?
+                    e.pixels(mut control)?
+                    for i in 0u64..image.len() {assert image[i]==control[i]}
+                }
+                e.capture("view-$tick.png")?
+                note(raw,"tick $tick sample $start centre ${hit.instance} depth ${hit.depth} rings ${rings.len()}\n")?
+            } else {let _=shot(mut e,f,batch)?}
+            if raw && tick<210 {
+                e.pixels(mut image)?
+                std.sys.Stdio.write_out_no_sigpipe(image)?
+            }
+            assert start==e.audio.now() && start==f.to_u64()*1600
+        }
+        if tick<210 {advance(mut e,tick)?}
+    }
+    note(raw,"PASS impact at 211200, rewind to 264000\n")?
+    e
+}
+
+pub fn main() needs {std.sys.Fs,std.sys.Stdio,std.sys.Env} fails {std.sys.IoError,breakwater.Fault} {
+    provide {breakwater.Device} {
+        let args=std.os.args()
+        let small=args.contains("--check")
+        let raw=args.contains("--rgba")
+        if raw && std.sys.Stdio.is_tty(1) {
+            std.sys.Stdio.eprintln("--rgba needs a binary output stream")
+            fail breakwater.Fault {code:7,operation:"rgba",id:0,message:"expected a pipe"}
+        }
+        let device=if small {breakwater.SOFTWARE_TEST} else {breakwater.REQUIRE_NVIDIA}
+        let flags=device | if args.contains("--quality") {breakwater.SUPERSAMPLE_2X} else {breakwater.SMOOTH_EDGES}
+        let e=coast(flags,if small {6u32} else {1u32},raw)?
+        breakwater.close(move e)?
+    }
+}
