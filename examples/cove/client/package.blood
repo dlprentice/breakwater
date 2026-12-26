@@ -1,0 +1,6 @@
+Package {
+    name: "cove"
+    version: "0.1.0"
+    entry: "cove.main"
+    deps: [Dep { name: "breakwater", source: .Path { path: "../breakwater" }, allow_ffi: true }]
+}

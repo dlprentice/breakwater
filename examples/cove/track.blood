@@ -1,0 +1,50 @@
+namespace cove
+
+// Keep the eye, sky, posts and time fixed. Only the hull moves over flat water.
+priv fn run() -> breakwater.Engine needs { breakwater.Device,std.sys.Fs,std.sys.Stdio }
+        fails { breakwater.Fault,std.sys.IoError } {
+    let e=breakwater.open(1920,1080,breakwater.REQUIRE_NVIDIA | breakwater.SMOOTH_EDGES)?
+    errdefer breakwater.abandon(move e)
+    let info=e.info()?
+    std.sys.Stdio.write_out("Device $info\n")?
+    let scene=std.sys.Fs.read("scene.glb")?
+    stage(mut e,scene)?
+    let view=frame(mut e,0)?
+    let boat=e.instance(104)?
+    e.detach(105)?
+    let water=breakwater.Water {instance:102,slope:0.0,speed:0.0}
+    for j in 0u32..6 {
+        if j==0 || j==5 { e.detach(104)? }
+        else {
+            let marker=boat
+            let a=if j==4 {1u32} else {j}
+            marker.pose.position.x=boat.pose.position.x+(a.to_f32()-2.0)*0.41
+            e.place(marker)?
+        }
+        e.draw_water(view,water)?
+        assert e.pick(720,980)?.instance==103
+        for i in 1u32..35 { assert e.pick(720+i*31,980)?.instance==102 }
+        e.capture("shift-$j.png")?
+    }
+    e.place(boat)?
+    // Eight stationary views. Only foam changes between on and off in each pair.
+    for j in 0u32..8 {
+        view.time_seconds=j.to_f32()*0.5
+        water.speed=1.0
+        water.slope=0.046
+        water.foam=0.0
+        e.draw_water(view,water)?
+        e.capture("without-$j.png")?
+        water.foam=0.43
+        e.draw_water(view,water)?
+        e.capture("foam-$j.png")?
+    }
+    e
+}
+
+pub fn main() needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,breakwater.Fault } {
+    provide { breakwater.Device } {
+        let e=run()?
+        breakwater.close(move e)?
+    }
+}

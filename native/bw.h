@@ -47,6 +47,13 @@ typedef struct {
 typedef struct { uint64_t instance; float depth; uint32_t material; BwVec3 normal; } BwHit;
 typedef struct { float x,y; BwVec3 color; float alpha; } BwOverlay;
 typedef struct { BwVec3 position,intensity; float radius,range; uint32_t shadow; } BwLamp;
+typedef struct {
+    uint64_t instance;
+    float level, slope, azimuth, speed;
+    BwVec3 body;
+    float foam;
+} BwWater;
+typedef struct { BwVec3 point; uint32_t group; } BwWaterCorner;
 typedef struct { uint64_t now_ns; int32_t swap_interval; uint32_t queued_frames; } BwStatus;
 uint32_t bw_abi(void);
 uint64_t bw_message(uint8_t*,size_t);
@@ -61,6 +68,8 @@ int32_t bw_overlay(uint64_t,const BwOverlay*,size_t,const uint32_t*,size_t);
 int32_t bw_lights(uint64_t,const BwLamp*,size_t);
 int32_t bw_status(uint64_t,BwStatus*);
 int32_t bw_draw(uint64_t,const BwView*,const BwInstance*,size_t);
+int32_t bw_draw_water(uint64_t,const BwView*,const BwInstance*,size_t,const BwWater*);
+int32_t bw_draw_water_masked(uint64_t,const BwView*,const BwInstance*,size_t,const BwWater*,const BwWaterCorner*,size_t);
 int32_t bw_capture(uint64_t,const uint8_t*,size_t);
 int32_t bw_pick(uint64_t,uint32_t,uint32_t,BwHit*);
 int32_t bw_poll(uint64_t,BwInput*);
@@ -70,6 +79,8 @@ int32_t bw_queue(uint64_t,const float*,size_t);
 }
 static_assert(sizeof(BwView)==128 && sizeof(BwVertex)==64 && sizeof(BwSurface)==40);
 static_assert(sizeof(BwOverlay)==24 && sizeof(BwStatus)==16);
+static_assert(sizeof(BwWater)==40 && offsetof(BwWater,body)==24);
+static_assert(sizeof(BwWaterCorner)==16 && offsetof(BwWaterCorner,group)==12);
 static_assert(sizeof(BwLamp)==36 && offsetof(BwLamp,shadow)==32);
 static_assert(sizeof(BwInstance)==80 && sizeof(BwPose)==44 && sizeof(BwInput)==272 && sizeof(BwHit)==32);
 #endif

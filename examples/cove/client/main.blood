@@ -1,0 +1,44 @@
+namespace cove
+
+priv fn run(flags:u32,film:bool,reflect:bool) -> breakwater.Engine needs { breakwater.Device,std.sys.Fs,std.sys.Stdio }
+        fails { breakwater.Fault,std.sys.IoError } {
+    let e=breakwater.open(1920,1080,flags)?
+    errdefer breakwater.abandon(move e)
+    let info=e.info()?
+    std.sys.Stdio.write_out("Device $info\n")?
+    let scene=std.sys.Fs.read("scene.glb")?
+    stage(mut e,scene)?
+    for tick in 0u32..121 {
+        let f=if tick==120 { 0u32 } else { tick }
+        if tick==120 {
+            e.reset()?
+            assert e.count()==0 && e.audio.now()==0
+            stage(mut e,scene)?
+        }
+        let key=tick==0 || tick==60 || tick==119 || tick==120
+        if film || key {
+            let view=frame(mut e,f)?
+            assert e.count()==5 && e.audio.now()==f.to_u64()*1600
+            present(mut e,view,reflect)?
+            e.capture("view-$tick.png")?
+            if key {
+                let at=e.pick(960,800)?
+                let water=e.pick(1070,625)?
+                let sky=e.pick(960,50)?
+                assert sky.instance==0 && at.instance==104 && water.instance==102
+                std.sys.Stdio.write_out("frame $tick water ${water.instance} boat ${at.instance} depth ${at.depth} sky ${sky.instance}\n")?
+            }
+        }
+        if tick<120 { let _=e.audio.mix(e.clock.next(),breakwater.Listener {position:v(0.0,1.7,6.0)})? }
+    }
+    e
+}
+
+pub fn main() needs { std.sys.Fs,std.sys.Stdio,std.sys.Env } fails { std.sys.IoError,breakwater.Fault } {
+    provide { breakwater.Device } {
+        let args=std.os.args()
+        let flags=breakwater.REQUIRE_NVIDIA | if args.contains("--quality") { breakwater.SUPERSAMPLE_2X } else { breakwater.SMOOTH_EDGES }
+        let e=run(flags,args.contains("--film"),!args.contains("--opaque"))?
+        breakwater.close(move e)?
+    }
+}

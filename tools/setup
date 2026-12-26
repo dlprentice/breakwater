@@ -4,7 +4,7 @@ set -euo pipefail
 unset CDPATH DISPLAY WAYLAND_DISPLAY
 umask 077
 usage="tools/setup NEW_PREFIX [--debian] [--nvidia]  or  tools/setup PREFIX --check"
-prefix=$(realpath -m "${1:?$usage}")
+prefix=$(realpath -m -- "${1:?$usage}")
 shift
 script=$(realpath -e -- "${BASH_SOURCE[0]}")
 cd -P -- "$(dirname -- "$script")/.."
@@ -19,7 +19,8 @@ for flag in "$@"; do
         *) echo "$usage" >&2; exit 2 ;;
     esac
 done
-if [[ "$prefix/" = "$PWD/"* || "$prefix" =~ [[:space:]:] || ${#prefix} -gt 62 ]]; then
+tools/check-output "$prefix" "$PWD"
+if [[ "$prefix" =~ [[:space:]:] || ${#prefix} -gt 62 ]]; then
     echo "Choose a short path outside the source tree, max 62 characters without whitespace or colon." >&2
     exit 2
 fi
@@ -32,7 +33,7 @@ inputs() (
     export LC_ALL=C
     sha256sum LICENSE VERSION workspace.blood notices/* \
         {first,viewer,probe,breakwater}/*.blood native/*.{c,h,cpp,hpp} shaders/* \
-        tests/*.{py,cpp,blood} tools/{setup,try,fetch-blood,fetch-baku,fetch-codec,build-device,check-device,embed.py,debian-prefix.py}
+        tests/*.{py,cpp,blood} tools/{setup,try,check-output,fetch-blood,fetch-baku,fetch-codec,build-device,check-device,embed.py,debian-prefix.py}
 )
 same_source() {
     inputs | cmp - "$prefix/SOURCE.sha256" || {

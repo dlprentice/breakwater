@@ -4,7 +4,7 @@ Use the [development setup](README.md#set-up-a-development-workspace) or [source
 
 ## An independent workspace
 
-In the shell from the build instructions, run the following to build the two-sail scene outside the SDK. All inputs come from that SDK. The game workspace needs the Blood 0.0.23 compiler on PATH, Clang and linkable libepoxy, SDL2, libpng16, json-c, libstdc++ and libm. The setup supplies the link paths. In a new Bash shell run `source /absolute/path/to/bw3/env.sh` and `work="$BREAKWATER_ROOT"` first. With the engine-only route, install the development packages for those names.
+In the shell from the build instructions, run the following to build the two-sail scene outside the SDK. All inputs come from that SDK. The game workspace needs the Blood 0.0.23 compiler on PATH, Clang and linkable libepoxy, SDL2, libpng16, json-c, libstdc++ and libm. The setup supplies the link paths. In a new Bash shell run `source /absolute/path/to/bw4/env.sh` and `work="$BREAKWATER_ROOT"` first. With the engine-only route, install the development packages for those names.
 
 ```sh
 set -eu
@@ -34,6 +34,31 @@ Package {
 
 Start `harbor/main.blood` with `namespace harbor`. Adapt [first/main.blood](first/main.blood) and build `blood build harbor.main --release -o run/player`. The dependency permits the engine to call its native library. Open one engine on one owner thread under `provide { breakwater.Device }`. Use `errdefer breakwater.abandon(move e)` to preserve the first failure and `breakwater.close(move e)?` for normal shutdown.
 
+## Find an operation and its callers
+
+From the top of your Blood workspace, use the pinned compiler. Put
+`BLOOD_CACHE_DIR` outside all Git checkouts. The following example runs
+inside the independent workspace above. It includes only the two packages
+listed in its `workspace.blood`.
+
+```sh
+(
+    cd "$game"
+    blood check
+    blood show --sig breakwater.Engine.pick breakwater.Mixer.start
+    blood show --callers breakwater.Engine.pick
+    blood show --callers breakwater.Mixer.start
+    blood show --json --sig breakwater.Engine.pick
+)
+```
+
+Use dots between the package, type and method. A signature includes its
+effect requirements and possible failure. Caller lists describe the current
+workspace and may include tests. For structured discovery require success
+and `ok: true`. In Blood 0.0.23, `blood show --json --sig breakwater.Engine.pik`
+exits 2, with `ok: false` and `error: "not_found"`. Treat spelling suggestions
+as hints. Check a corrected name before using it.
+
 ## Pick a device explicitly
 
 - CPU checks use `breakwater.open(640,360,breakwater.SOFTWARE_TEST)?`, `LIBGL_ALWAYS_SOFTWARE=1`, `EGL_PLATFORM=surfaceless` and no display variables. Require a Mesa llvmpipe desktop GL 4.5 context in `e.info()?`. Zero flags request hardware. Use the offline mixer without an output device.
@@ -49,6 +74,10 @@ Start `harbor/main.blood` with `namespace harbor`. Adapt [first/main.blood](firs
 4. Draw `e.draw(view)?` and read `e.pick(x,y)?` in top-left output pixels. Reversed depth is 1 at the near plane and 0 at the far plane. Zero instance means empty. An overlay uses indexed triangles in output pixels with straight linear RGBA. It leaves the world pick intact. Call `e.capture` after drawing a fresh frame.
 5. Choose a rational cadence with `breakwater.cadence(30,1)?`. Advance once per tick with `e.audio.mix(e.clock.next(),listener)?`. At 30 Hz a tick is 1,600 interleaved stereo frames at 48 kHz. Drawing a second view advances neither clock. Schedule voices at absolute sample frames. Mono emitters accept spatial position, gain, filter and pitch updates. Stereo clips retain channel order and support gain and stop. See [audio.blood](breakwater/audio.blood).
 6. A higher revision replaces geometry on the same asset ID. Failed uploads preserve the previous accepted revision. `e.detach` removes a single instance. `e.reset()?` clears resources, instances, lights, overlays, controls, voices and clocks. Rebuild the requested state, including any lower revision, and draw before picking.
+
+## Water and motion
+
+The [two-camera launch](examples/cove/README.md) shows how to draw reflections on an existing flat mesh, use moving convex openings and preserve the real depth and ID of the floor beneath a boat. The ordinary draw path stays opaque. Rebuild with matching preview 4 Blood files and native archive before using either water call.
 
 ## Content limits
 

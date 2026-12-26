@@ -139,14 +139,18 @@ int32_t bw_lights(uint64_t id,const BwLamp* lights,size_t count) {
     });
 }
 
-int32_t bw_draw(uint64_t id,const BwView* view,const BwInstance* items,size_t count) {
+static int32_t draw(uint64_t id,const BwView* view,const BwInstance* items,size_t count,
+                    bool reflect,const BwWater* water,const BwWaterCorner* dry=nullptr,size_t corners=0) {
     return call(id,[&](auto& owner) {
         owner.renderer.readback_ready(false);
         require(view,"expected view");
+        require(!reflect || water,"expected a water description");
+        require(corners<=bw::water_corner_limit,"expected at most 64 water corners");
+        auto outlines=slice(dry,corners);
         auto instances=slice(items,count);
         owner.platform.begin_frame();
         try {
-            auto buffer=owner.renderer.draw(*view,instances);
+            auto buffer=owner.renderer.draw(*view,instances,water,outlines);
             owner.platform.present(buffer);
             owner.renderer.readback_ready(true);
         } catch(...) {
@@ -154,6 +158,19 @@ int32_t bw_draw(uint64_t id,const BwView* view,const BwInstance* items,size_t co
             throw;
         }
     });
+}
+
+int32_t bw_draw(uint64_t id,const BwView* view,const BwInstance* items,size_t count) {
+    return draw(id,view,items,count,false,nullptr);
+}
+
+int32_t bw_draw_water(uint64_t id,const BwView* view,const BwInstance* items,size_t count,const BwWater* water) {
+    return draw(id,view,items,count,true,water);
+}
+
+int32_t bw_draw_water_masked(uint64_t id,const BwView* view,const BwInstance* items,size_t count,
+                             const BwWater* water,const BwWaterCorner* dry,size_t corners) {
+    return draw(id,view,items,count,true,water,dry,corners);
 }
 
 int32_t bw_capture(uint64_t id,const uint8_t* path,size_t n) {

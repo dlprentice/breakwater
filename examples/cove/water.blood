@@ -1,0 +1,8 @@
+namespace cove
+
+priv fn present(mut e:breakwater.Engine,view:breakwater.View,reflect:bool)
+        needs { breakwater.Device } fails { breakwater.Fault } {
+    if reflect {
+        e.draw_water(view,breakwater.Water { instance:102, slope:0.046, foam:0.43 })?
+    } else { e.draw(view)? }
+}

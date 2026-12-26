@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# A Blood cache under any Git working tree fails, even under an unrelated parent.
+# Pass a destination and the engine source root. Never create a directory here.
+set -euo pipefail
+unset CDPATH
+dest=$(realpath -m -- "${1:?expected a destination}")
+root=$(realpath -e -- "${2:?expected the engine source root}")
+if [[ "$dest/" == "$root/"* ]]; then
+    echo "Choose an output directory outside the source tree." >&2
+    exit 2
+fi
+dir=$dest
+while :; do
+    if [[ -e "$dir/.git" || -L "$dir/.git" ]]; then
+        echo "Blood needs a cache outside all Git checkouts. Choose a directory outside $dir." >&2
+        exit 2
+    fi
+    [[ "$dir" != / ]] || break
+    dir=$(dirname -- "$dir")
+done

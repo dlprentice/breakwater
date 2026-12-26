@@ -1,0 +1,8 @@
+namespace cove
+
+// This file alone replaces water.blood for the unmodified preview 3 control.
+priv fn present(mut e:breakwater.Engine,view:breakwater.View,reflect:bool)
+        needs { breakwater.Device } fails { breakwater.Fault } {
+    assert !reflect
+    e.draw(view)?
+}

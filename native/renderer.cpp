@@ -360,7 +360,7 @@ void Renderer::local_shadows(std::span<const BwInstance> items) {
     }
 }
 
-void Renderer::light_uniforms() {
+void Renderer::light_uniforms(Program& program) {
     float positions[16][4]{}, powers[16][4]{};
     GLint indices[16]{};
     int layer=0;
@@ -373,10 +373,10 @@ void Renderer::light_uniforms() {
         indices[i]=l.shadow?layer++:-1;
     }
     GLsizei n=GLsizei(lamps.size());
-    lamp_scene.integer("lampCount",uint32_t(n));
-    glUniform4fv(lamp_scene.loc("lampPosition[0]"),n,positions[0]);
-    glUniform4fv(lamp_scene.loc("lampPower[0]"),n,powers[0]);
-    glUniform1iv(lamp_scene.loc("lampCube[0]"),n,indices);
+    program.integer("lampCount",uint32_t(n));
+    glUniform4fv(program.loc("lampPosition[0]"),n,positions[0]);
+    glUniform4fv(program.loc("lampPower[0]"),n,powers[0]);
+    glUniform1iv(program.loc("lampCube[0]"),n,indices);
     glActiveTexture(GL_TEXTURE5);
     glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY,layer && cube_storage?cube_texture:0);
 }
@@ -392,7 +392,7 @@ void Renderer::lighting(Program& program,const BwView& v) {
     program.integer("style",v.style);
 }
 
-void Renderer::submit(Program& program,std::span<const BwInstance> items,const mat4& clip,bool shadows,bool local) {
+void Renderer::submit(Program& program,std::span<const BwInstance> items,const mat4& clip,bool shadows,bool two_sided) {
     program.mat("clip",clip);
     for(const auto& item:items) {
         auto it=assets.find(item.asset);
@@ -407,7 +407,7 @@ void Renderer::submit(Program& program,std::span<const BwInstance> items,const m
         }
         for(const auto& s:asset.parts) {
             const auto& m=s.surface;
-            if(local || m.double_sided) glDisable(GL_CULL_FACE);
+            if(two_sided || m.double_sided) glDisable(GL_CULL_FACE);
             else glEnable(GL_CULL_FACE);
             if(!shadows) {
                 program.vec("base",xyz(m.color)*xyz(item.tint));
@@ -426,8 +426,157 @@ void Renderer::submit(Program& program,std::span<const BwInstance> items,const m
     }
 }
 
-GLuint Renderer::draw(const BwView& v,std::span<const BwInstance> items) {
+// One planar reflection. Half the output pixel density plus an overscan
+// margin for displaced coordinates. A second depth texture holds the
+// nearest opaque fragment before the water is drawn.
+void Renderer::ensure_pool() {
+    if(pool) return;
+    auto p=std::make_unique<Pool>();
+    p->width=(5*width+7)/8;
+    p->height=(5*height+7)/8;
+    auto image=[&](int w,int h,GLenum format) {
+        auto id=p->owned.texture();
+        unit(0,id);
+        glTexStorage2D(GL_TEXTURE_2D,1,format,w,h);
+        GLint filter=format==GL_RGBA16F?GL_LINEAR:GL_NEAREST;
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,filter);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,filter);
+        clamp_to_edge();
+        return id;
+    };
+    p->surface.build(shader::water_vert,shader::water_frag);
+    p->reflection.build(shader::mirror_vert,shader::local_frag);
+    p->mirror=image(p->width,p->height,GL_RGBA16F);
+    p->distance=image(p->width,p->height,GL_DEPTH_COMPONENT32F);
+    p->behind=image(width*sample_scale,height*sample_scale,GL_DEPTH_COMPONENT32F);
+    p->fbo=p->owned.framebuffer();
+    glBindFramebuffer(GL_FRAMEBUFFER,p->fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,p->mirror,0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_TEXTURE_2D,p->distance,0);
+    check("allocate reflection targets");
+    attached();
+    pool=std::move(p);
+}
+
+void Renderer::reflect(const BwView& v,std::span<const BwInstance> items,
+                       const mat4& mirror_clip,const mat4& light_clip,float level) {
+    auto& program=pool->reflection;
+    program.use();
+    lighting(program,v);
+    light_uniforms(program);
+    program.mat("lightClip",light_clip);
+    program.scalar("shadowScale",2*v.shadow_extent/resolution);
+    glBindFramebuffer(GL_FRAMEBUFFER,pool->fbo);
+    glViewport(0,0,pool->width,pool->height);
+    constexpr float zero[4]{};
+    glClearBufferfv(GL_COLOR,0,zero);
+    glClearDepth(0.);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    struct Restore {
+        ~Restore() {
+            glFrontFace(GL_CCW);
+            glDisable(GL_CLIP_DISTANCE0);
+        }
+    } restore;
+    glFrontFace(GL_CW);
+    glEnable(GL_CLIP_DISTANCE0);
+    vec3 eye=xyz(v.camera.eye);
+    eye.y=2*level-eye.y;
+    program.vec("eye",eye);
+    program.scalar("reflectionHeight",level);
+    submit(program,items,mirror_clip,false);
+    check("reflected scene");
+}
+
+// Bound the work per pixel. Prepare world XZ half-planes once per view.
+// The common case (no dry regions) sends only a zero region count.
+struct WaterMask {
+    static constexpr int limit=8;
+    int count=0;
+    GLint ends[limit];
+    vec4 bounds[limit],edges[water_corner_limit];
+
+    WaterMask(std::span<const BwWaterCorner> dry,BwVec3 eye) {
+        require(dry.size()<=water_corner_limit,"expected at most 64 water corners");
+        for(auto c:dry) {
+            require(finite(xyz(c.point)) && std::abs(c.point.x)<=100000.f && std::abs(c.point.z)<=100000.f,
+                    "expected finite water corners within the world");
+        }
+        const dvec2 origin(eye.x,eye.z);
+        auto point=[&](size_t i) { return dvec2(dry[i].point.x,dry[i].point.z)-origin; };
+        for(size_t start=0;start<dry.size();) {
+            require(count<limit,"expected at most eight dry regions");
+            size_t end=start+1;
+            auto group=dry[start].group;
+            while(end<dry.size() && dry[end].group==group) ++end;
+            require(end-start>=3,"expected at least three water corners per dry region");
+            for(int j=0;j<count;++j)
+                require(dry[ends[j]-1].group!=group,"keep each dry region contiguous");
+            dvec2 low=point(start),high=low;
+            // Check every other point against every edge. Adjacent turns
+            // alone would also accept a self-intersecting star.
+            double winding=0.;
+            for(size_t i=start;i<end;++i) {
+                const size_t next=i+1==end?start:i+1;
+                auto a=point(i),b=point(next);
+                low=min(low,a);
+                high=max(high,a);
+                auto direction=b-a;
+                require(length(direction)>=1.e-6,"duplicate or collapsed water corners");
+                dvec2 normal(-direction.y,direction.x);
+                for(size_t k=start;k<end;++k) {
+                    if(k==i || k==next) continue;
+                    const double side=dot(point(k)-a,normal);
+                    if(!winding) winding=side>0.?1.:-1.;
+                    require(side*winding>0.,"expected a strictly convex water outline in either winding");
+                }
+                // Shared edges use the same anchor even with reversed winding.
+                if(std::tie(a.x,a.y)>std::tie(b.x,b.y)) a=b;
+                edges[i]=vec4(a,normal*winding);
+            }
+            bounds[count]=vec4(low,high);
+            ends[count++]=GLint(end);
+            start=end;
+        }
+    }
+
+    void upload(Program& program) const {
+        program.integer("dryCount",uint32_t(count));
+        if(!count) return;
+        glUniform1iv(program.loc("dryEnd[0]"),count,ends);
+        glUniform4fv(program.loc("dryBounds[0]"),count,value_ptr(bounds[0]));
+        glUniform4fv(program.loc("dryEdge[0]"),ends[count-1],value_ptr(edges[0]));
+    }
+};
+
+void Renderer::liquid(const BwView& v,const BwWater& water,const BwInstance& surface,
+                      const mat4& clip,const mat4& mirror_clip,const WaterMask& mask) {
+    glCopyImageSubData(depth,GL_TEXTURE_2D,0,0,0,0,pool->behind,GL_TEXTURE_2D,0,0,0,0,
+                       width*sample_scale,height*sample_scale,1);
+    auto& program=pool->surface;
+    program.use();
+    mask.upload(program);
+    lighting(program,v);
+    program.mat("mirrorClip",mirror_clip);
+    program.scalar("mirrorScale",mirror_scale);
+    program.vec("body",xyz(water.body));
+    program.scalar("slope",water.slope);
+    program.scalar("azimuth",water.azimuth);
+    program.scalar("speed",water.speed);
+    program.scalar("foam",water.foam);
+    program.scalar("fogDensity",v.fog);
+    program.scalar("nearZ",v.camera.near_z);
+    program.scalar("farZ",v.camera.far_z);
+    unit(6,pool->mirror);
+    unit(7,pool->distance);
+    unit(8,pool->behind);
+    submit(program,{&surface,1},clip,false,true);
+}
+
+GLuint Renderer::draw(const BwView& v,std::span<const BwInstance> items,const BwWater* water,
+                      std::span<const BwWaterCorner> dry) {
     ready=false;
+    const WaterMask mask(dry,v.camera.eye);
     for(const auto& item:items) require(assets.contains(item.asset),"unknown mesh ID");
     const auto& c=v.camera;
     require(c.near_z>0 && c.near_z<c.far_z && c.vertical_fov>0 && c.vertical_fov<3.14159f,
@@ -437,6 +586,40 @@ GLuint Renderer::draw(const BwView& v,std::span<const BwInstance> items) {
     const mat4 view=lookAtRH(xyz(c.eye),center,xyz(c.up));
     const mat4 projection=perspectiveRH_ZO(c.vertical_fov,float(width)/height,c.far_z,c.near_z);
     const mat4 clip=projection*view;
+    mat4 mirror_clip(1.f);
+    std::vector<BwInstance> rest;
+    const BwInstance* surface=nullptr;
+    if(water) {
+        require(water->instance && std::abs(water->level)<=100000.f && c.eye.y>water->level &&
+                water->slope>=0 && water->slope<=.4f && water->speed>=0 && water->speed<=20 &&
+                std::abs(water->azimuth)<=1000 && water->foam>=0 && water->foam<=1 &&
+                all(greaterThanEqual(xyz(water->body),vec3(0))) && all(lessThanEqual(xyz(water->body),vec3(1))),
+                "invalid water description or camera below surface");
+        rest.reserve(items.size());
+        for(const auto& item:items) {
+            if(item.id!=water->instance) {
+                rest.push_back(item);
+                continue;
+            }
+            require(!surface,"duplicate water instance");
+            surface=&item;
+            const auto& mesh=*assets.at(item.asset);
+            const mat4 model=matrix(item.pose);
+            const float radius=dot(abs(vec3(model[0].y,model[1].y,model[2].y)),mesh.half);
+            const float offset=std::abs((model*vec4(mesh.center,1)).y-water->level);
+            require(radius+offset<=.001f,"expected a horizontal mesh at the water level");
+        }
+        require(surface,"missing water instance");
+        if(v.style&16u) surface=nullptr; // Albedo diagnostic shows the authored surface.
+        if(surface) {
+            items=rest;
+            mat4 reflection(1.f);
+            reflection[1].y=-1.f;
+            reflection[3].y=2*water->level;
+            mirror_clip=scale(mat4(1.f),vec3(mirror_scale,mirror_scale,1.f))*clip*reflection;
+            ensure_pool();
+        }
+    }
     vec3 light=normalize(xyz(v.sun_direction));
     float r=v.shadow_extent;
     vec3 up=std::abs(light.y)>.98f?vec3(1,0,0):vec3(0,1,0);
@@ -470,17 +653,27 @@ GLuint Renderer::draw(const BwView& v,std::span<const BwInstance> items) {
     glClearBufferuiv(GL_COLOR,1,zero_ui);
     glClearBufferfv(GL_COLOR,2,zero);
     glClearDepth(0.);
-    glClear(GL_DEPTH_BUFFER_BIT);
+    // The Mesa CPU worker can defer a framebuffer depth clear past a direct
+    // image copy when no opaque fragments are drawn. Make the storage clear explicit.
+    if(surface) glClearTexImage(depth,0,GL_DEPTH_COMPONENT,GL_FLOAT,zero);
+    else glClear(GL_DEPTH_BUFFER_BIT);
     auto& main_pass=lamps.empty()?scene:lamp_scene;
     main_pass.use();
     lighting(main_pass,v);
-    if(!lamps.empty()) light_uniforms();
+    if(!lamps.empty()) light_uniforms(main_pass);
     main_pass.mat("lightClip",light_clip);
     main_pass.scalar("shadowScale",2*r/resolution);
     unit(0,shadow);
     unit(1,0);
     unit(2,0);
+    if(surface) {
+        reflect(v,items,mirror_clip,light_clip,water->level);
+        main_pass.use();
+        glBindFramebuffer(GL_FRAMEBUFFER,scene_fbo);
+        glViewport(0,0,width*sample_scale,height*sample_scale);
+    }
     submit(main_pass,items,clip,false);
+    if(surface) liquid(v,*water,*surface,clip,mirror_clip,mask);
 
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);

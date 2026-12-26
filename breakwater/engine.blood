@@ -139,6 +139,28 @@ pub fn Engine.draw(mut e: Engine, view: View) needs { Device } fails { Fault } {
     e.rendered = true
 }
 
+/// Draw with depth-tested planar reflection on one existing instance.
+/// This choice belongs to the current view and does not change later ordinary draws.
+pub fn Engine.draw_water(mut e: Engine, view: View, water: Water) needs { Device } fails { Fault } {
+    e.live()?
+    e.rendered = false
+    if !view.valid() { fail problem(7,"draw_water",water.instance,"invalid camera or lighting") }
+    checked(Device.draw_water(e.device,view,e.items,water),"draw_water",water.instance)?
+    e.rendered = true
+}
+
+/// Leave the surfaces behind water visible and pickable inside these outlines.
+/// Supply up to eight convex groups, 64 corners total, either winding.
+/// Intersect the posed hull with this view's water level. Overlapping groups form a union.
+pub fn Engine.draw_water_masked(mut e: Engine, view: View, water: Water, dry: [WaterCorner])
+        needs { Device } fails { Fault } {
+    e.live()?
+    e.rendered = false
+    if !view.valid() { fail problem(7,"draw_water_masked",water.instance,"invalid camera or lighting") }
+    checked(Device.draw_water_masked(e.device,view,e.items,water,dry),"draw_water_masked",water.instance)?
+    e.rendered = true
+}
+
 pub fn Engine.capture(e: Engine, path: str) needs { Device } fails { Fault } {
     e.live()?
     if !e.rendered { fail problem(9,"capture",0,"draw current scene first") }

@@ -3,6 +3,7 @@
 set -euo pipefail
 unset CDPATH DISPLAY WAYLAND_DISPLAY
 export LC_ALL=C
+out=$(realpath -m -- "${2:?expected a new output directory}")
 script=$(realpath -e -- "${BASH_SOURCE[0]}")
 cd -P -- "$(dirname -- "$script")/.."
 mode=${1:?usage: tools/try software|nvidia NEW_DIR [CODEC_DIR]}
@@ -11,8 +12,7 @@ case "$mode" in
     nvidia) unset LIBGL_ALWAYS_SOFTWARE; args=() ;;
     *) echo "expected software or nvidia" >&2; exit 2 ;;
 esac
-out=$(realpath -m "${2:?expected a new output directory}")
-case "$out/" in "$PWD/"*) echo "use a new directory outside the checkout" >&2; exit 2 ;; esac
+tools/check-output "$out" "$PWD"
 test "$#" -le 3 || exit 2
 compiler=$(command -v blood) || { echo "put Blood 0.0.23 on PATH" >&2; exit 1; }
 test "$(sha256sum < "$compiler" | cut -d' ' -f1)" = 94a976eface5c6d2aa6e47ecc67791e0efbd041c6cc01b56c430428855e3d654 || {

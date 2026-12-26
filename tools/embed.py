@@ -13,6 +13,9 @@ for path in sorted(source.iterdir()):
     if "#include" in text or ')SHADER"' in text:
         raise ValueError(path)
     chunks.append(f'inline constexpr char {name}[] = R"SHADER({text})SHADER";')
+    if path.name=="scene.vert":
+        version, body=text.split("\n",1)
+        chunks.append(f'inline constexpr char mirror_vert[] = R"SHADER({version}\n#define MIRROR\n{body})SHADER";')
     if path.name=="scene.frag":
         version, body=text.split("\n",1)
         chunks.append(f'inline constexpr char local_frag[] = R"SHADER({version}\n#define LOCAL_LIGHTS\n{body})SHADER";')

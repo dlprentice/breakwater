@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Run from the Breakwater source root. Keep generation, linking and output separate.
+set -euo pipefail
+unset CDPATH DISPLAY WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE
+usage="examples/cove/run NEW_DIR device|kit|sdk PATH [--track | [--launch [--check] | --opaque] --film --quality]"
+(( $# >= 3 )) || { echo "$usage" >&2; exit 2; }
+out=$(realpath -m -- "$1")
+tools/check-output "$out" "$PWD"
+mode=$2
+src=$(realpath "$3")
+shift 3
+track=0
+launch=0
+software=0
+args=()
+for flag in "$@"; do
+    case "$flag" in
+        --track) track=1 ;;
+        --launch) launch=1 ;;
+        --check) software=1 ;;
+        --opaque|--film|--quality) args+=("$flag") ;;
+        *) echo "$usage" >&2; exit 2 ;;
+    esac
+done
+if ((track && (launch || ${#args[@]}))); then echo "$usage" >&2; exit 2; fi
+if ((software)); then
+    ((launch)) || { echo "--check requires --launch" >&2; exit 2; }
+    export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless
+    args+=(--check)
+fi
+if ((launch)) && [[ " ${args[*]} " == *" --opaque "* ]]; then
+    echo "$usage" >&2
+    exit 2
+fi
+input=examples/cove
+export BAKU_GPU=0
+mkdir "$out"
+export BLOOD_CACHE_DIR="$out/cache"
+mkdir -p "$out"/{cache,scene,client/cove,run}
+client="$out/client"
+case "$mode" in
+    kit|sdk)
+        if [[ "$mode" == kit ]]; then
+            python3 "$src/check.py" --verify
+        else
+            (cd "$src" && sha256sum --check --quiet SHA256SUMS)
+        fi
+        cp -r "$src/breakwater" "$client/"
+        read -r version < "$src/VERSION"
+        if [[ "$version" == breakwater-0.1.0-preview.4 ]]; then
+            cp "$input/water.blood" "$client/cove/pass.blood"
+        elif [[ "$version" == breakwater-0.1.0-preview.3 ]]; then
+            ((track==0 && launch==0)) || { echo "water requires preview 4 or later" >&2; exit 2; }
+            cp "$input/control.blood" "$client/cove/pass.blood"
+            args+=(--opaque)
+        else
+            echo "expected preview 3 control or preview 4 SDK" >&2
+            exit 2
+        fi
+        ;;
+    device)
+        (cd "$src" && sha256sum --check archive.sha256)
+        mkdir -p "$client/breakwater/lib"
+        cp breakwater/*.blood "$client/breakwater/"
+        cp "$src/libbreakwater.a" "$client/breakwater/lib/"
+        cp "$input/water.blood" "$client/cove/pass.blood"
+        ;;
+    *) echo "$usage" >&2; exit 2 ;;
+esac
+printf '%s\n' 'Workspace { members: ["breakwater","cove"] }' > "$client/workspace.blood"
+cp "$input/client"/{package,scene}.blood "$client/cove/"
+if ((track)); then
+    cp "$input/track.blood" "$client/cove/main.blood"
+elif ((launch)); then
+    cp "$input/launch.blood" "$client/cove/main.blood"
+else
+    cp "$input/client/main.blood" "$client/cove/"
+fi
+cp "$input/author/shore.blood" "$out/scene/"
+params=()
+if ((launch)); then params=(-- deep=true); fi
+ba run "$out/scene/shore.blood" --out "$out/run/scene.glb" "${params[@]}" > "$out/author.json"
+(
+    cd "$client"
+    blood check
+    blood test
+    blood build cove.main --release -o "$out/run/cove"
+)
+script="$PWD/$input/measure.py"
+cd "$out/run"
+sha256sum cove scene.glb
+./cove "${args[@]}" | tee result.log
+if ((software)); then
+    grep -Fq 'llvmpipe' result.log
+else
+    grep -Fq 'Device NVIDIA Corporation' result.log
+fi
+if ((track)); then
+    python3 "$script"
+else
+    cmp view-0.png view-120.png
+    if ((launch)); then
+        cmp flood-0.png flood-120.png
+        cmp deck-0.png deck-120.png
+        for tick in 0 30 60 90 119 120; do
+            grep -Fq "tick $tick water 102 deck 104 material 4 " result.log
+        done
+    fi
+    sha256sum view-{0,60,119,120}.png
+fi

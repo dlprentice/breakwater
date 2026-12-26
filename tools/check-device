@@ -17,6 +17,8 @@ case "$mode" in
         unset LIBGL_ALWAYS_SOFTWARE
         "$bin/device"
         "$bin/lamps"
+        "$bin/water"
+        "$bin/filter"
         (cd quality && "$bin/device" --quality)
         (cd smooth && "$bin/device" --smooth)
         ;;
@@ -24,6 +26,8 @@ case "$mode" in
         export LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy
         "$bin/platform"
         "$bin/lamps" --software
+        "$bin/water" --software
+        "$bin/filter" --software
         "$bin/device" --software
         (cd quality && "$bin/device" --software --quality)
         (cd smooth && "$bin/device" --software --smooth)

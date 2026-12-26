@@ -1,0 +1,111 @@
+namespace cove
+
+// The Baku launch has 25 sloped stations on each side. Intersect the
+// mid-plank lines with the actual water level after pitch, roll and yaw.
+// This prescribed route keeps every station straddling the water.
+// Use the same unit quaternion for Pose.point and the rendered hull.
+priv fn section(t:f32, side:f32, y:f32) -> breakwater.V3 {
+    let scale=1.0+0.285*y
+    v(1.90*t*scale,y,side*(0.085+(1.0-t*t)*(0.704-0.069*t))*scale)
+}
+
+priv fn waterline(pose:breakwater.Pose,level:f32) -> Vec<breakwater.WaterCorner> {
+    let points:Vec<breakwater.WaterCorner> = []
+    for j in 0..2 {
+        let side=j.to_f32()*2.0-1.0
+        for i in 0..25 {
+            let t=side*(i.to_f32()/12.0-1.0)
+            let a=pose.point(section(t,side,-0.284))
+            let b=pose.point(section(t,side,0.274))
+            assert a.y<level && b.y>level
+            let point=a.plus(b.minus(a).times((level-a.y)/(b.y-a.y)))
+            points.push(breakwater.WaterCorner {point,group:104})
+        }
+    }
+    points
+}
+
+priv fn probe(mut e:breakwater.Engine, view:breakwater.View, water:breakwater.Water,
+              dry:[breakwater.WaterCorner], pivot:breakwater.V3,tick:u32,divisor:u32)
+        needs { breakwater.Device,std.sys.Stdio } fails { breakwater.Fault,std.sys.IoError } {
+    let x=960u32/divisor
+    let y=540u32/divisor
+    let top=view
+    top.camera.eye=pivot.plus(v(0.0,3.56,0.0))
+    top.camera.target=pivot
+    top.camera.up=v(0.0,0.0,-1.0)
+    e.draw_water_masked(top,water,[])?
+    let flooded=e.pick(x,y)?
+    assert flooded.instance==102
+    e.capture("flood-$tick.png")?
+    e.draw_water_masked(top,water,dry)?
+    let inside=e.pick(x,y)?
+    assert inside.instance==104 && inside.depth<flooded.depth
+    e.capture("deck-$tick.png")?
+    assert e.pick(x,60u32/divisor)?.instance==102
+    let surface=e.instance(102)?
+    e.detach(102)?
+    e.draw(top)?
+    let control=e.pick(x,y)?
+    assert inside.instance==control.instance && inside.depth==control.depth && inside.material==control.material
+    assert inside.normal.minus(control.normal).length()==0.0
+    e.place(surface)?
+    e.draw_water(top,water)?
+    assert e.pick(x,y)?.instance==102
+    std.sys.Stdio.write_out("tick $tick water ${flooded.instance} deck ${inside.instance} material ${inside.material} depth ${inside.depth} sample ${e.audio.now()}\n")?
+}
+
+priv fn run(flags:u32,film:bool) -> breakwater.Engine needs { breakwater.Device,std.sys.Fs,std.sys.Stdio }
+        fails { breakwater.Fault,std.sys.IoError } {
+    let divisor=if (flags & breakwater.SOFTWARE_TEST)!=0 { 6u32 } else { 1u32 }
+    let e=breakwater.open(1920u32/divisor,1080u32/divisor,flags)?
+    errdefer breakwater.abandon(move e)
+    let info=e.info()?
+    std.sys.Stdio.write_out("Device $info\n")?
+    let scene=std.sys.Fs.read("scene.glb")?
+    stage(mut e,scene)?
+    let water=breakwater.Water {instance:102,slope:0.039,foam:0.17}
+    for tick in 0u32..121 {
+        let f=tick%120
+        if tick==120 {
+            e.reset()?
+            assert e.count()==0 && e.audio.now()==0
+            stage(mut e,scene)?
+        }
+        let t=f.to_f32()/30.0
+        let view=frame(mut e,f)?
+        e.detach(105)?
+        let roll=0.087*(t*2.9).sin()
+        let pitch=0.039*(t*2.1).cos()
+        let hull=breakwater.Pose {position:v(1.64+0.33*(t*1.36).sin(),0.046*(t*2.12).sin(),0.27-t*0.43),
+            rotation:breakwater.yaw(0.32+0.44*(t*1.37).sin())
+                .compose(breakwater.Rotation {z:(pitch*0.5).sin(),w:(pitch*0.5).cos()})
+                .compose(breakwater.Rotation {x:(roll*0.5).sin(),w:(roll*0.5).cos()})}
+        e.place(breakwater.Instance { id:104,asset:4,pose:hull,wear:0.09 })?
+        e.lights([breakwater.Lamp { position:v(-1.183,1.49,1.6),intensity:v(1.25,0.37,0.081),radius:0.139,range:3.96 },
+                  breakwater.Lamp { position:hull.point(v(-1.44,0.554,0.0)),intensity:v(0.32,0.123,0.024),radius:0.138,range:2.17 }])?
+        let dry=waterline(hull,water.level)
+        let blend=0.5-0.5*(t*1.5707963).cos()
+        let rise=0.248+blend*1.05
+        let distance=5.85-blend*1.64
+        view.camera.eye=hull.position.plus(v(-0.67+0.28*t,distance*rise.sin(),distance*rise.cos()))
+        view.camera.target=hull.position.plus(v(-0.16,0.41-0.42*blend,0.0))
+        let key=tick%30==0 || tick==119
+        if key { probe(mut e,view,water,dry,hull.position,tick,divisor)? }
+        if divisor==1 || key || film { e.draw_water_masked(view,water,dry)? }
+        if film || key { e.capture("view-$tick.png")? }
+        assert e.count()==4 && e.audio.now()==f.to_u64()*1600
+        if tick<120 { let _=e.audio.mix(e.clock.next(),breakwater.Listener {position:view.camera.eye})? }
+    }
+    e
+}
+
+pub fn main() needs { std.sys.Fs,std.sys.Stdio,std.sys.Env } fails { std.sys.IoError,breakwater.Fault } {
+    provide { breakwater.Device } {
+        let args=std.os.args()
+        let device=if args.contains("--check") { breakwater.SOFTWARE_TEST } else { breakwater.REQUIRE_NVIDIA }
+        let flags=device | if args.contains("--quality") { breakwater.SUPERSAMPLE_2X } else { breakwater.SMOOTH_EDGES }
+        let e=run(flags,args.contains("--film"))?
+        breakwater.close(move e)?
+    }
+}

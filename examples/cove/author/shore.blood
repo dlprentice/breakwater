@@ -1,0 +1,771 @@
+use baku;
+
+// Original procedural harbour. Author in right-handed metres, +Y up, forward -Z.
+// Convert to Baku coordinates only when writing the positions.
+@derive(Copy)
+priv struct P { x:f32, y:f32, z:f32 }
+priv fn p(x:f32,y:f32,z:f32) -> P { P {x,y,z} }
+priv fn P.add(a:P,b:P) -> P { p(a.x+b.x,a.y+b.y,a.z+b.z) }
+priv fn P.sub(a:P,b:P) -> P { p(a.x-b.x,a.y-b.y,a.z-b.z) }
+priv fn P.mul(a:P,k:f32) -> P { p(a.x*k,a.y*k,a.z*k) }
+priv fn P.cross(a:P,b:P) -> P { p(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x) }
+priv fn P.norm(a:P) -> P { a.mul(1.0/(a.x*a.x+a.y*a.y+a.z*a.z).sqrt()) }
+priv fn lerp(a:P,b:P,t:f32) -> P { a.add(b.sub(a).mul(t)) }
+priv fn ring(a:f32) -> P { p(a.cos(),0.0,-a.sin()) }
+priv const TAU:f32 = 6.2831853
+
+priv struct Dice { state:u64 }
+priv fn Dice.r(mut d:Dice) -> f32 {
+    d.state=(d.state*48271)%2147483647
+    d.state.to_f32()/2147483648.0
+}
+
+priv struct Batch {
+    pos:Vec<f32> = []
+    col:Vec<f32> = []
+    idx:Vec<u32> = []
+}
+
+priv fn Batch.vertex(mut m:Batch,a:P,c:P) {
+    m.pos.push(a.x)
+    m.pos.push(-a.z)
+    m.pos.push(a.y)
+    m.col.push(c.x)
+    m.col.push(c.y)
+    m.col.push(c.z)
+    m.col.push(1.0)
+}
+
+priv fn Batch.face(mut m:Batch,i:u32,j:u32,k:u32) {
+    m.idx.push(i)
+    m.idx.push(j)
+    m.idx.push(k)
+}
+
+priv fn Batch.tri(mut m:Batch,a:P,b:P,c:P,color:P) {
+    let i=(m.pos.len()/3).to_u32()
+    m.vertex(a,color)
+    m.vertex(b,color)
+    m.vertex(c,color)
+    m.face(i,i+1,i+2)
+}
+
+priv fn Batch.quad(mut m:Batch,a:P,b:P,c:P,d:P,color:P) {
+    let i=(m.pos.len()/3).to_u32()
+    m.vertex(a,color)
+    m.vertex(b,color)
+    m.vertex(c,color)
+    m.vertex(d,color)
+    m.face(i,i+1,i+2)
+    m.face(i+2,i+3,i)
+}
+
+priv fn Batch.slab(mut m:Batch,o:P,r:P,u:P,color:P) {
+    m.quad(o.sub(r).sub(u),o.add(r).sub(u),o.add(r).add(u),o.sub(r).add(u),color)
+}
+
+priv fn Batch.box(mut m:Batch,o:P,x:P,y:P,z:P,c:P) {
+    m.slab(o.add(z),x,y,c)
+    m.slab(o.sub(z),y,x,c)
+    m.slab(o.add(x),y,z,c)
+    m.slab(o.sub(x),z,y,c)
+    m.slab(o.add(y),z,x,c)
+    m.slab(o.sub(y),x,z,c)
+}
+
+priv fn Batch.block(mut m:Batch,o:P,w:f32,h:f32,d:f32,c:P) {
+    m.box(o,p(w*0.5,0.0,0.0),p(0.0,h*0.5,0.0),p(0.0,0.0,d*0.5),c)
+}
+
+priv fn Batch.pipe(mut m:Batch,a:P,b:P,r:f32,t:f32,n:u32,c:P) {
+    let axis=b.sub(a).norm()
+    let base=if axis.y.abs()>0.87 { p(0.0,0.0,1.0) } else { p(0.0,1.0,0.0) }
+    let x=axis.cross(base).norm()
+    let y=axis.cross(x)
+    let v=x
+    for i in 0u32..n {
+        let f=TAU*(i+1).to_f32()/n.to_f32()
+        let w=x.mul(f.cos()).add(y.mul(f.sin()))
+        let ar=a.add(v.mul(r))
+        let br=b.add(v.mul(t))
+        let aw=a.add(w.mul(r))
+        let bw=b.add(w.mul(t))
+        m.quad(ar,aw,bw,br,c)
+        m.tri(a,aw,ar,c)
+        m.tri(b,br,bw,c)
+        v=w
+    }
+}
+
+priv fn put(s:baku.Scene,name:str,b:Batch,mat:baku.Mat) needs { baku.Baku } fails { baku.BaError } {
+    let _=s.mesh(name,b.pos,b.idx)?.flat()?.attr_set_colors("Col",baku.Domain.Point,b.col)?.mat(mat)?
+}
+
+// Split slate shore, pine whorls and ridges. Geometry is generated in material batches.
+priv fn rock(mut m:Batch,mut d:Dice,o:P,r:f32,h:f32,t:f32,pigment:P) {
+    let phi=d.r()*TAU
+    let x=ring(phi).mul(r)
+    let z=ring(phi+1.5707963).mul(t)
+    let top=o.add(p((d.r()-0.5)*r*0.46,h,(d.r()-0.5)*t*0.42))
+    let prev=o
+    let prevTop=o
+    let first=o
+    let firstTop=o
+    let n=5u32+(d.r()*4.0).to_u32()
+    let lid=pigment.mul(1.25+d.r()*0.38)
+    for i in 0u32..n+1 {
+        let a=TAU*(i.to_f32()+0.32*d.r())/n.to_f32()
+        let rim=x.mul(a.cos()).add(z.mul(a.sin())).mul(0.78+0.36*d.r())
+        let pos=o.add(rim).sub(p(0.0,h*(0.3+0.28*d.r()),0.0))
+        let peak=top.add(rim.mul(0.61+0.26*d.r())).sub(p(0.0,h*(0.07+0.5*d.r()),0.0))
+        if i==0 { first=pos; firstTop=peak }
+        if i==n { pos=first; peak=firstTop }
+        if i>0 {
+            let tint=pigment.mul(0.73+0.39*d.r())
+            m.tri(prev,pos,peak,tint)
+            m.tri(peak,prevTop,prev,tint.mul(0.9+0.3*d.r()))
+            m.tri(prevTop,peak,top,lid.mul(0.8+0.25*d.r()))
+        }
+        prev=pos
+        prevTop=peak
+    }
+}
+
+priv fn pine(mut m:Batch,mut d:Dice,o:P,h:f32) {
+    let lean=p(d.r()*0.12-0.06,1.0,d.r()*0.08-0.04).mul(h)
+    let pigment=lerp(p(0.018,0.046,0.038),p(0.06,0.124,0.067),d.r())
+    let width=h*(0.10+d.r()*0.082)
+    let bottom=0.1+0.18*d.r()
+    let n=6u32+(d.r()*4.0).to_u32()
+    m.pipe(o,o.add(lean.mul(0.93)),0.012*h,0.004*h,5,p(0.079,0.048,0.031))
+    for i in 0u32..n {
+        let t=i.to_f32()/n.to_f32()
+        let k=bottom+t*(0.92-bottom)
+        let anchor=o.add(lean.mul(k))
+        let a=d.r()*TAU
+        let shade=pigment.mul(0.48+0.72*t+0.21*d.r())
+        let radius=width*(0.99-0.72*t)
+        let peak=o.add(lean.mul(std.f32.min(1.0,k+0.24-0.06*t)))
+        let last=anchor
+        let first=anchor
+        for j in 0..11 {
+            let angle=a+TAU*(j.to_f32()+0.23*d.r())*0.1
+            let length=if j%2==0 {0.72+d.r()*0.64} else {0.34+0.39*d.r()}
+            let tip=anchor.add(ring(angle).mul(length*radius)).sub(p(0.0,h*(0.013+0.046*d.r())*length,0.0))
+            if j==0 { first=tip } else {
+                if j==10 { tip=first }
+                m.tri(last,tip,peak,shade.mul(0.66+0.53*d.r()))
+                m.tri(tip,last,anchor,shade.mul(0.35))
+            }
+            last=tip
+        }
+    }
+}
+
+// Heightfield with a low saddle to preserve the sun's reflection.
+priv fn ridge(x:f32,k:f32) -> f32 {
+    let a=x*0.019+k*4.67
+    let h=0.47+0.26*(a*1.63).sin()+0.176*(a*3.91).cos()+0.066*(a*10.9).cos()+0.043*(a*32.9).sin()
+    let valley=0.28+0.72*std.f32.min(1.0,((x-19.0)*0.031).abs())
+    (0.024+(0.15+0.055*k)*h)*valley
+}
+
+priv fn mountains(s:baku.Scene,mut d:Dice,mat:baku.Mat) needs { baku.Baku } fails { baku.BaError } {
+    let m=Batch {}
+    for layer in 0..4 {
+        let k=layer.to_f32()
+        let depth=104.0+k*k*57.0
+        let stone=lerp(p(0.051,0.108,0.099),p(0.193,0.228,0.317),k*0.333)
+        for j in 0..10 {
+            let q=j.to_f32()*0.1
+            let last=p(0.0,0.0,0.0)
+            let prior=last
+            let color=stone
+            for i in 0..301 {
+                let x=(i.to_f32()-150.0)*0.79
+                let y=ridge(x,k)
+                let shape=p(x*depth*0.01,depth*y,-depth)
+                let row=p(0.0,-depth*y-2.0,0.147*depth)
+                let a=shape.add(row.mul(q))
+                let b=shape.add(row.mul(q+0.1))
+                let noise=((i*1009+j*717+layer*513).to_f32().sin()*2.0).sin()
+                let cliff=(x*0.18+q*1.06+k*1.78).sin()
+                let variation=0.024*depth*(1.0-q)*(0.8*cliff+0.2*noise)
+                a.z+=variation
+                let noise2=(((i*1009+(j+1)*717+layer*513).to_f32()).sin()*2.0).sin()
+                b.z+=0.024*depth*(0.9-q)*(0.8*(x*0.18+(q+0.1)*1.06+k*1.78).sin()+0.2*noise2)
+                if i>0 {
+                    color=stone.mul(0.56+d.r()*0.23+0.26*(1.0-q))
+                    if y*(1.0-q)>0.178+0.02*d.r() && k>1.0 { color=p(0.79,0.796,0.856).mul(0.69+0.28*d.r()) }
+                    m.quad(prior,b,a,last,color)
+                }
+                last=a
+                prior=b
+            }
+        }
+    }
+    put(s,"Shore.Ranges",m,mat)?
+}
+
+priv fn bluff(s:baku.Scene,mut d:Dice,mat:baku.Mat,base:P,span:f32,width:f32,h:f32,count:u32,tag:str)
+        needs { baku.Baku } fails { baku.BaError } {
+    let cliffs=Batch {}
+    let trees=Batch {}
+    let floor=p(0.134,0.141,0.147)
+    let scrub=p(0.14,0.165,0.063)
+    let stone=p(0.32,0.27,0.23)
+    let rad=std.f32.min(span,width)
+    for j in 0u32..6 {
+        let a=j.to_f32()/6.0
+        let b=(j+1).to_f32()/6.0
+        for i in 0u32..64 {
+            let u=ring(TAU*i.to_f32()/64.0)
+            let v=ring(TAU*(i+1).to_f32()/64.0)
+            let s0=p(u.x*span,0.0,u.z*width)
+            let s1=p(v.x*span,0.0,v.z*width)
+            let ya=p(0.0,h*(1.0-a*a)-0.19,0.0)
+            let yb=p(0.0,h*(1.0-b*b)-0.19,0.0)
+            let tint=lerp(scrub,floor,b*b).mul(0.67+0.31*d.r())
+            let end=base.add(s0.mul(b)).add(yb)
+            let next=base.add(s1.mul(b)).add(yb)
+            if j==0 { cliffs.tri(end,next,base.add(ya),tint) }
+            else { cliffs.quad(end,next,base.add(s1.mul(a)).add(ya),base.add(s0.mul(a)).add(ya),tint) }
+        }
+    }
+    for i in 0..405 {
+        let a=d.r()*TAU
+        let dist=0.28+0.79*d.r()
+        let scale=rad*(0.016+0.107*d.r()*d.r())
+        let y=h*(1.0-dist*dist)-0.31
+        let o=base.add(p(span*a.cos()*dist,y,width*a.sin()*dist))
+        let color=lerp(floor,stone,d.r()).mul(0.62+0.66*d.r())
+        rock(mut cliffs,mut d,o,scale*1.56,scale*1.35+0.21,scale*0.89,color)
+    }
+    for i in 0u32..count {
+        let a=d.r()*TAU
+        let dist=0.16+0.79*d.r()
+        let o=base.add(p(span*a.cos()*dist,h*(1.0-dist*dist)-0.39,width*a.sin()*dist))
+        if tag=="Point" && o.x> -22.0 && o.x< -3.0 && o.z> -66.0 { continue }
+        let h0=(0.065+0.47*d.r()*d.r())*rad
+        pine(mut trees,mut d,o,1.05+h0)
+    }
+    // A dense, lower line of young trees keeps the distant shore legible.
+    for i in 0..270 {
+        let a=d.r()*TAU
+        let dist=0.51+0.45*d.r()
+        let o=base.add(p(span*a.cos()*dist,h*(1.0-dist*dist)-0.22,width*a.sin()*dist))
+        if tag=="Point" && o.x> -20.0 && o.x< -2.0 && o.z> -61.0 { continue }
+        let tip=0.68+2.03*d.r()
+        let hue=lerp(p(0.023,0.047,0.041),p(0.099,0.13,0.038),d.r())
+        let high=o.add(p(0.16*(d.r()-0.5),tip,0.0))
+        for j in 0..8 {
+            let theta=TAU*j.to_f32()/8.0
+            let r=tip*0.26
+            let low=o.add(ring(theta).mul(r))
+            let end=o.add(ring(theta+TAU/8.0).mul(r))
+            trees.tri(low,end,high,hue)
+        }
+    }
+    put(s,"Shore.$tag-Rock",cliffs,mat)?
+    put(s,"Shore.$tag-Pine",trees,mat)?
+}
+
+// Lantern gallery, watch room and the keepers' two cabins.
+priv fn tower(mut m:Batch,mut glow:Batch,o:P) {
+    let ivory=p(0.90,0.81,0.631)
+    let red=p(0.61,0.047,0.024)
+    let iron=p(0.026,0.044,0.052)
+    let glass=p(0.03,0.075,0.091)
+    let footing=p(0.402,0.348,0.279)
+    let metal=p(0.068,0.145,0.135)
+    m.pipe(o.sub(p(0.0,1.5,0.0)),o,2.68,2.48,24,footing)
+    let lo=o
+    for j in 0..5 {
+        let k=j.to_f32()
+        let top=o.add(p(0.0,2.04*(k+1.0),0.0))
+        let c=if j==1 || j==3 { red } else { ivory }
+        let radius=2.134-0.134*k
+        m.pipe(lo,top,radius,radius-0.134,32,c)
+        let h=1.01+2.04*k
+        let z=radius-0.035
+        m.block(o.add(p(0.0,h,z)),0.47,1.06,0.11,iron)
+        m.block(o.add(p(0.0,h,z+0.07)),0.315,0.83,0.064,glass)
+        m.block(o.add(p(0.0,h-0.587,z)),0.67,0.103,0.304,ivory)
+        m.block(o.add(p(z,h+0.48,0.0)),0.089,0.77,0.36,iron)
+        lo=top
+    }
+    m.pipe(lo,lo.add(p(0.0,0.54,0.0)),1.55,2.17,32,ivory)
+    lo=lo.add(p(0.0,0.54,0.0))
+    m.pipe(lo,lo.add(p(0.0,0.24,0.0)),2.24,2.24,32,iron)
+    lo=lo.add(p(0.0,0.24,0.0))
+    m.pipe(lo,lo.add(p(0.0,0.59,0.0)),1.35,1.32,24,metal)
+    let l=lo.add(p(0.0,0.585,0.0))
+    glow.pipe(l,l.add(p(0.0,1.59,0.0)),1.23,1.23,16,ivory)
+    let roof=l.add(p(0.0,1.59,0.0))
+    m.pipe(roof,roof.add(p(0.0,0.21,0.0)),1.66,1.65,24,iron)
+    m.pipe(roof.add(p(0.0,0.20,0.0)),roof.add(p(0.0,1.1,0.0)),1.65,0.24,24,red)
+    m.pipe(roof,roof.add(p(0.0,2.44,0.0)),0.085,0.038,9,metal)
+    for j in 0..16 {
+        let a=ring(TAU*j.to_f32()/16.0)
+        let b=ring(TAU*(j+1).to_f32()/16.0)
+        let post=lo.add(a.mul(2.12))
+        m.pipe(post,post.add(p(0.0,1.05,0.0)),0.04,0.04,6,iron)
+        m.pipe(l.add(a.mul(1.245)),roof.add(a.mul(1.245)),0.057,0.057,6,iron)
+        for i in 0..2 {
+            let rail=lo.add(p(0.0,0.48+0.55*i.to_f32(),0.0))
+            m.pipe(rail.add(a.mul(2.12)),rail.add(b.mul(2.12)),0.042,0.042,6,iron)
+        }
+    }
+}
+
+priv fn hut(mut m:Batch,mut glow:Batch,o:P,w:f32,h:f32,z:f32) {
+    let red=p(0.457,0.052,0.027)
+    let trim=p(0.849,0.76,0.62)
+    let roof=p(0.052,0.089,0.105)
+    let stone=p(0.223,0.20,0.183)
+    m.block(o.sub(p(0.0,0.95,0.0)),w+0.17,2.15,z+0.17,stone)
+    m.block(o.add(p(0.0,h*0.5,0.0)),w,h,z,red)
+    let ridge=o.add(p(0.0,h+1.31,0.0))
+    let long=p(0.0,0.0,z*0.5+0.28)
+    for j in 0..2 {
+        let sign=j.to_f32()*2.0-1.0
+        let side=p(sign*(w*0.5+0.31),-1.48,0.0)
+        let up=long.cross(side).norm().mul(sign*0.126)
+        m.box(ridge.add(side.mul(0.5)),side.mul(0.5),up,long.mul(sign),roof)
+        let wall=ridge.add(p(0.0,0.0,sign*z*0.5))
+        m.tri(wall,wall.add(p(-w*0.5*sign,-1.31,0.0)),wall.add(p(w*0.5*sign,-1.31,0.0)),red)
+        for k in 0..2 {
+            let f=k.to_f32()*2.0-1.0
+            m.block(o.add(p(sign*w*0.492,h*0.49,f*z*0.492)),0.172,h,0.169,trim)
+        }
+        let opening=o.add(p(sign*w*0.225,h*0.53,z*0.5))
+        m.block(opening,1.08,1.26,0.208,trim)
+        glow.block(opening.add(p(0.0,0.0,0.106)),0.87,1.09,0.044,trim)
+        m.block(opening.add(p(0.0,0.0,0.149)),0.075,1.16,0.06,trim)
+        m.block(opening.add(p(0.0,0.1,0.149)),0.91,0.062,0.06,trim)
+    }
+    m.block(o.add(p(0.0,1.03,z*0.5)),0.9,2.12,0.221,roof)
+    m.block(ridge.add(p(-0.57,-0.12,-0.88)),0.56,1.89,0.58,stone)
+    m.block(ridge.add(p(-0.57,0.83,-0.88)),0.71,0.15,0.73,roof)
+}
+
+priv fn harbour(s:baku.Scene,stone:baku.Mat) needs { baku.Baku } fails { baku.BaError } {
+    let m=Batch {}
+    let glow=Batch {}
+    tower(mut m,mut glow,p(-15.6,3.93,-60.4))
+    hut(mut m,mut glow,p(-9.61,3.15,-56.1),5.72,2.94,6.1)
+    hut(mut m,mut glow,p(-3.94,2.49,-58.8),4.32,2.58,5.9)
+    let timber=p(0.22,0.103,0.046)
+    for j in 0..9 {
+        let z= -56.0+j.to_f32()*1.82
+        let x= -9.4-j.to_f32()*0.24
+        for i in 0..2 {
+            let o=p(x+1.0*(2.0*i.to_f32()-1.0),0.0,z)
+            m.pipe(o.sub(p(0.0,0.81,0.0)),o.add(p(0.0,2.19,0.0)),0.11,0.126,8,timber)
+            m.block(o.add(p(0.0,2.05,0.0)),0.26,0.17,0.26,p(0.86,0.82,0.62))
+        }
+        m.block(p(x,1.36,z),1.91,0.23,2.13,timber)
+    }
+    let glass=s.material("Light",baku.pbr(0.95,0.39,0.058,0.0,0.26).emit(1.0,0.345,0.039,5.1))?
+    put(s,"Shore.Beacon",m,stone)?
+    put(s,"Shore.Light",glow,glass)?
+}
+
+// Raised, pegged timber walk with salt-weathered grain and a catenary hand line.
+priv fn rope(mut m:Batch,a:P,b:P,h:f32,rad:f32,color:P) {
+    let last=a
+    for j in 1..19 {
+        let t=j.to_f32()/18.0
+        let next=lerp(a,b,t).sub(p(0.0,4.0*t*(1.0-t)*h,0.0))
+        m.pipe(last,next,rad,rad,7,color)
+        last=next
+    }
+}
+
+priv fn wharf(s:baku.Scene,mut d:Dice) needs { baku.Baku } fails { baku.BaError } {
+    let m=Batch {}
+    let brass=Batch {}
+    let glow=Batch {}
+    let dark=p(0.071,0.058,0.048)
+    let tar=p(0.021,0.028,0.041)
+    let copper=p(0.47,0.246,0.062)
+    let fiber=p(0.533,0.388,0.219)
+    let wood=p(0.323,0.186,0.113)
+    let iron=p(0.129,0.139,0.139)
+    let x= -2.26
+    for j in 0..33 {
+        let z= -2.24+0.238*j.to_f32()
+        let y=0.465+d.r()*0.013
+        let c=lerp(wood,p(0.248,0.217,0.192),d.r()).mul(0.66+d.r()*0.53)
+        let width=1.96+d.r()*0.081
+        let depth=0.214+d.r()*0.016
+        m.block(p(x,y-0.046,z),width,0.092,depth,c)
+        // Narrow splits and pale grain follow the long axis of each plank.
+        for k in 0..22 {
+            let len=0.025+d.r()*0.69
+            let u=x+(d.r()-0.5)*(width-len)
+            let v=z+(d.r()-0.5)*(depth-0.022)
+            let tone=if k%3==0 {0.45+0.26*d.r()} else {1.14+0.32*d.r()}
+            m.tri(p(u-0.5*len,y+0.001,v),p(u,y+0.001,v+0.012*d.r()),p(u+0.5*len,y+0.001,v+0.003*d.r()),c.mul(tone))
+        }
+        for k in 0..2 {
+            let u=x+(k.to_f32()*2.0-1.0)*0.825
+            for l in 0..2 {
+                let v=z+(l.to_f32()*2.0-1.0)*0.059
+                brass.pipe(p(u,y-0.008,v),p(u,y+0.003,v),0.009,0.011,7,iron)
+            }
+        }
+    }
+    for k in 0..2 {
+        let u=x+(k.to_f32()*2.0-1.0)*1.077
+        m.block(p(x+(k.to_f32()*2.0-1.0)*0.81,0.27,1.40),0.205,0.204,7.51,dark)
+        let prior=p(0.0,0.0,0.0)
+        for j in 0..5 {
+            let z= -2.18+j.to_f32()*1.89
+            let h=1.118+0.13*d.r()
+            let cap=p(u,h,z)
+            m.pipe(p(u,-0.42,z),cap,0.125,0.113,13,wood.mul(0.65))
+            m.pipe(p(u,-0.08,z),p(u,0.176,z),0.13,0.126,13,dark)
+            m.pipe(cap,cap.add(p(0.0,0.014,0.0)),0.111,0.108,13,wood.mul(1.36))
+            for l in 0..3 {
+                let bottom=cap.sub(p(0.0,0.124+l.to_f32()*0.034,0.0))
+                m.pipe(bottom,bottom.add(p(0.0,0.028,0.0)),0.127,0.127,15,fiber.mul(0.772+l.to_f32()*0.107))
+            }
+            for l in 0..2 {
+                let bottom=cap.sub(p(0.0,0.295+l.to_f32()*0.31,0.0))
+                brass.pipe(bottom,bottom.add(p(0.0,0.043,0.0)),0.13,0.129,15,tar)
+            }
+            let line=cap.sub(p(0.0,0.14,0.0))
+            if j>0 { rope(mut m,prior,line,0.226+d.r()*0.099,0.022,fiber) }
+            prior=line
+        }
+    }
+    for j in 0..7 {
+        let a=TAU*j.to_f32()/7.0
+        let r=0.242-0.019*j.to_f32()
+        let middle=p(-1.91,0.489+j.to_f32()*0.021,0.68).add(ring(a).mul(0.022))
+        for k in 0..27 {
+            let b=TAU*k.to_f32()/27.0
+            m.pipe(middle.add(ring(b).mul(r)),middle.add(ring(b+TAU/27.0).mul(r)),0.016,0.016,6,fiber.mul(0.82))
+        }
+    }
+    // Copper lamp. The warm centre and cold metal have distinct materials.
+    let base=p(-1.183,1.29,1.6)
+    brass.pipe(base.sub(p(0.0,0.184,0.0)),base,0.104,0.122,18,tar)
+    brass.pipe(base,base.add(p(0.0,0.08,0.0)),0.143,0.128,20,copper)
+    let lid=base.add(p(0.0,0.332,0.0))
+    glow.pipe(base.add(p(0.0,0.075,0.0)),lid,0.095,0.086,16,p(1.0,0.9,0.47))
+    brass.pipe(lid,lid.add(p(0.0,0.075,0.0)),0.175,0.073,20,copper)
+    brass.pipe(lid,lid.add(p(0.0,0.121,0.0)),0.051,0.051,16,tar)
+    for i in 0..6 {
+        let r=ring(i.to_f32()*TAU/6.0)
+        brass.pipe(base.add(r.mul(0.122)),lid.add(r.mul(0.112)),0.009,0.009,6,tar)
+    }
+    let lumber=s.material("Salt",baku.pbr(1.0,1.0,1.0,0.0,0.68))?
+    let hardware=s.material("Bronze",baku.pbr(1.0,1.0,1.0,0.71,0.41))?
+    let lantern=s.material("Fresnel",baku.pbr(1.0,0.68,0.27,0.0,0.29).emit(1.0,0.374,0.054,9.4))?
+    put(s,"Pier.Walk",m,lumber)?
+    put(s,"Pier.Iron",brass,hardware)?
+    put(s,"Pier.Lamp",glow,lantern)?
+}
+
+// A small lapstrake tender. Stations run fore and aft along X.
+// The sole is above the reference plane to keep the inside dry.
+priv fn hull(t:f32,k:f32,side:f32) -> P {
+    let a=t*t
+    let breadth=0.056+0.71*(1.0-a)*(1.0-0.19*t)
+    let flare=0.52+0.69*k-0.21*k*k
+    let sheer=0.46+0.21*a+0.076*t+0.036*a*a
+    p(t*(1.78+0.29*k),-0.136+sheer*k+0.146*k,breadth*side*flare)
+}
+
+priv fn skiff(s:baku.Scene,mut d:Dice) needs { baku.Baku } fails { baku.BaError } {
+    let m=Batch {}
+    let gear=Batch {}
+    let stripe=p(0.95,0.53,0.108)
+    let teak=p(0.474,0.204,0.084)
+    let blue=p(0.017,0.176,0.207)
+    let ivory=p(0.909,0.830,0.625)
+    let scarlet=p(0.72,0.093,0.027)
+    let brass=p(0.56,0.286,0.071)
+    let iron=p(0.031,0.045,0.048)
+    let cord=p(0.47,0.36,0.19)
+    for j in 0..2 {
+        let side=j.to_f32()*2.0-1.0
+        for i in 0..26 {
+            let a=side*(i.to_f32()/13.0-1.0)
+            let b=a+side/13.0
+            for k in 0..7 {
+                let low=k.to_f32()/7.0
+                let high=low+1.0/7.0
+                let shift=p(0.0,0.0,0.016*side)
+                let u=hull(a,low,side)
+                let v=hull(b,low,side)
+                let w=hull(b,high,side)
+                let x=hull(a,high,side)
+                let c=if k<2 {scarlet} else if k==6 {ivory} else {blue.mul(0.82+k.to_f32()*0.04)}
+                m.quad(u.add(shift),v.add(shift),w,x,c.mul(0.97+0.06*d.r()))
+                m.quad(u,v,v.add(shift),u.add(shift),c.mul(0.57))
+                m.quad(u,x,w,v,lerp(teak,ivory,0.26+0.1*d.r()))
+            }
+            let u=hull(a,1.0,side)
+            let v=hull(b,1.0,side)
+            m.pipe(u,v,0.043,0.043,9,teak)
+            let shift=p(0.0,0.0,0.027*side)
+            m.pipe(hull(a,0.795,side).add(shift),hull(b,0.795,side).add(shift),0.011,0.011,6,stripe)
+            if i%2==0 {
+                let low=hull(a,0.38,side).sub(shift.mul(1.57))
+                m.pipe(low,u.sub(shift.mul(1.22)),0.018,0.021,6,teak.mul(0.80))
+                gear.pipe(u.sub(shift),u.add(shift.mul(1.81)),0.012,0.014,7,brass)
+            }
+        }
+        let bottom=hull(side,0.0,0.0)
+        let top=hull(side,1.0,0.0)
+        m.pipe(bottom,top.add(p(0.0,0.128,0.0)),0.045,0.078,9,teak)
+        gear.pipe(top.add(p(0.0,0.061,0.0)),top.add(p(0.0,0.136,0.0)),0.076,0.083,9,brass)
+        m.quad(hull(side,0.0,side),hull(side,0.0,-side),hull(side,1.0,-side),hull(side,1.0,side),blue)
+        let o=p(side*0.57,0.496,side*0.67)
+        gear.pipe(o.sub(p(0.0,0.07,0.0)),o.add(p(0.0,0.131,0.0)),0.015,0.015,8,brass)
+        for k in 0..2 {
+            let start=o.add(p(0.0,0.129,0.0))
+            let tip=start.add(p(0.0,0.065,0.055*(2.0*k.to_f32()-1.0)))
+            gear.pipe(start,tip,0.014,0.012,7,brass)
+        }
+    }
+    for i in 0..26 {
+        let a=i.to_f32()/13.0-1.0
+        let b=a+1.0/13.0
+        let f=p(0.0,0.124,0.0)
+        let x=p(1.89*a,0.0,0.0)
+        let y=p(1.89*b,0.0,0.0)
+        let z=p(0.0,0.0,0.78*hull(a,0.46,1.0).z)
+        let w=p(0.0,0.0,0.78*hull(b,0.46,1.0).z)
+        m.quad(x.add(f).add(z),y.add(f).add(w),y.add(f).sub(w),x.add(f).sub(z),teak.mul(0.72+0.3*d.r()))
+    }
+    for j in 0..3 {
+        let x=(j.to_f32()-1.0)*1.09
+        let width=1.81*hull(x/1.98,0.8,1.0).z
+        m.block(p(x,0.379,0.0),0.277,0.069,width,teak)
+        for k in 0..2 {
+            let z=(k.to_f32()-0.5)*(width-0.112)
+            gear.block(p(x,0.415,z),0.164,0.005,0.037,iron)
+        }
+    }
+    // Two loose oars, one rolled a quarter turn.
+    for j in 0..2 {
+        let side=2.0*j.to_f32()-1.0
+        let z=side*0.256
+        let a=p(-1.48*side,0.452,z)
+        let b=p(0.797*side,0.451,z+0.061)
+        m.pipe(a,b,0.024,0.033,12,teak.mul(1.23))
+        m.pipe(lerp(a,b,0.38),lerp(a,b,0.47),0.036,0.037,12,cord)
+        m.block(p(1.164*side,0.452,z+0.064),0.76,0.045,0.154,ivory)
+        m.block(p(1.223*side,0.453,z+0.064),0.091,0.048,0.157,scarlet)
+    }
+    // Two fenders, fastened to the near rail with short lines.
+    for j in 0..2 {
+        let t=(j.to_f32()-0.5)*0.91
+        let q=hull(t,1.0,1.0)
+        let start=q.add(p(0.0,-0.121,0.092))
+        m.pipe(q,start,0.011,0.011,6,cord)
+        let bottom=start.sub(p(0.0,0.269,0.0))
+        m.pipe(bottom,start,0.061,0.063,12,ivory)
+        for i in 0..2 {
+            let cap=if i==0 {bottom} else {start}
+            m.pipe(cap.sub(p(0.0,0.037,0.0)),cap.add(p(0.0,0.025,0.0)),0.057,0.06,12,scarlet)
+        }
+    }
+    let painted=s.material("Enamel",baku.pbr(1.0,1.0,1.0,0.029,0.417))?
+    let fitted=s.material("Patina",baku.pbr(1.0,1.0,1.0,0.64,0.31))?
+    put(s,"Dory.Laps",m,painted)?
+    put(s,"Dory.Fittings",gear,fitted)?
+    let line=Batch {}
+    rope(mut line,p(0.0,0.0,0.0),p(1.0,0.0,0.0),0.212,0.013,cord)
+    put(s,"Line.Mooring",line,painted)?
+}
+
+// Deep, straight-sided launch. Mid-plank waterline stations are shared
+// with the independent runtime example through the published dimensions.
+// The central band has homothetic sections, so all four corners of each
+// sloped side panel lie on its plane under arbitrary rigid motion.
+priv fn chine(t:f32,side:f32,y:f32,offset:f32) -> P {
+    let scale=1.0+0.285*y+offset
+    p(1.90*t*scale,y,side*(0.085+(1.0-t*t)*(0.704-0.069*t))*scale)
+}
+
+// A plank ends just inside the thickness of the side. Interpolate the
+// actual, faceted section at each board corner instead of using the width
+// of the hull at the centre of the entire seat.
+priv fn timber_edge(x:f32,y:f32) -> f32 {
+    let span=1.90*(1.0+0.285*y-0.010)
+    assert x.abs()<span
+    let u=(x/span+1.0)*12.0
+    let i=u.to_u32().to_f32()
+    let a=chine(i/12.0-1.0,1.0,y,-0.010)
+    let b=chine((i+1.0)/12.0-1.0,1.0,y,-0.010)
+    lerp(a,b,u-i).z
+}
+
+priv fn timber(mut m:Batch,x:f32,y:f32,w:f32,h:f32,count:u32,c:P) {
+    for i in 0u32..count {
+        let a=x+w*(i.to_f32()/count.to_f32()-0.5)
+        let b=x+w*((i+1).to_f32()/count.to_f32()-0.5)
+        let lo=y-h*0.5
+        let hi=y+h*0.5
+        let l=timber_edge(a,lo)
+        let r=timber_edge(b,lo)
+        let s=timber_edge(a,hi)
+        let t=timber_edge(b,hi)
+        m.quad(p(a,hi,s),p(b,hi,t),p(b,hi,-t),p(a,hi,-s),c)
+        m.quad(p(a,lo,-l),p(b,lo,-r),p(b,lo,r),p(a,lo,l),c)
+        m.quad(p(a,lo,l),p(b,lo,r),p(b,hi,t),p(a,hi,s),c)
+        m.quad(p(a,hi,-s),p(b,hi,-t),p(b,lo,-r),p(a,lo,-l),c)
+        if i==0 { m.quad(p(a,lo,-l),p(a,lo,l),p(a,hi,s),p(a,hi,-s),c) }
+        if i+1==count { m.quad(p(b,lo,r),p(b,lo,-r),p(b,hi,-t),p(b,hi,t),c) }
+    }
+}
+
+priv fn launch(s:baku.Scene,mut d:Dice) needs { baku.Baku } fails { baku.BaError } {
+    let hull=Batch {}
+    let rails=Batch {}
+    let fittings=Batch {}
+    let lamp=Batch {}
+    let pine=p(0.489,0.179,0.049)
+    let cedar=p(0.287,0.086,0.023)
+    let ink=p(0.024,0.027,0.025)
+    let paint=p(0.012,0.096,0.152)
+    let zinc=p(0.24,0.272,0.295)
+    let brass=p(0.843,0.414,0.090)
+    let tape=p(0.876,0.713,0.423)
+    let red=p(0.615,0.037,0.012)
+    for j in 0..2 {
+        let side=j.to_f32()*2.0-1.0
+        for i in 0..24 {
+            let a=side*(i.to_f32()/12.0-1.0)
+            let b=side*((i+1).to_f32()/12.0-1.0)
+            let topA=0.36+0.176*a*a-0.025*a
+            let topB=0.36+0.176*b*b-0.025*b
+            for k in 0..4 {
+                let low=if k==0 { -0.284 } else { if k==1 { 0.156 } else { if k==2 {0.184} else {0.274} } }
+                let high=if k==0 { 0.156 } else { if k==1 { 0.184 } else { 0.274 } }
+                let ha=if k==3 { topA } else { high }
+                let hb=if k==3 { topB } else { high }
+                let shade=if k==0 { red } else if k==1 { tape } else { paint }
+                hull.quad(chine(a,side,low,0.019),chine(b,side,low,0.019),
+                          chine(b,side,hb,0.019),chine(a,side,ha,0.019),shade.mul(0.91+0.10*d.r()))
+                hull.quad(chine(a,side,low,-0.019),chine(a,side,ha,-0.019),
+                          chine(b,side,hb,-0.019),chine(b,side,low,-0.019),pine.mul(0.7+0.23*d.r()))
+            }
+            let u=chine(a,side,topA,0.0)
+            let w=chine(b,side,topB,0.0)
+            hull.quad(chine(a,side,topA,0.019),chine(b,side,topB,0.019),
+                      chine(b,side,topB,-0.019),chine(a,side,topA,-0.019),cedar)
+            rails.pipe(u,w,0.042,0.042,10,cedar)
+            if i%2==0 {
+                rails.pipe(chine(a,side,-0.216,-0.03),u.sub(p(0.0,0.01,side*0.031)),0.023,0.023,7,cedar)
+                fittings.pipe(u,u.add(p(0.0,0.048,0.0)),0.011,0.010,8,brass)
+            }
+            rails.pipe(chine(a,side,0.28,0.018),chine(b,side,0.28,0.018),0.009,0.009,6,tape)
+        }
+        // Close stern and bow at both the inner and outer plank lines.
+        let top=0.536-0.025*side
+        for k in 0..2 {
+            let offset=(k.to_f32()*2.0-1.0)*0.019
+            let sign=if k==0 { -side } else { side }
+            // Match the side vertices exactly at every paint band. A single
+            // full-height end leaves T junctions along the sloping chines.
+            let low = -0.284
+            for band in 0..4 {
+                let high=if band==0 {0.156} else if band==1 {0.184} else if band==2 {0.274} else {top}
+                hull.quad(chine(side,sign,low,offset),chine(side,-sign,low,offset),
+                          chine(side,-sign,high,offset),chine(side,sign,high,offset),cedar)
+                low=high
+            }
+        }
+        let t=chine(side,0.0,top,0.0)
+        rails.pipe(t.add(p(0.0,0.0,-0.108)),t.add(p(0.0,0.0,0.108)),0.051,0.051,8,pine)
+        fittings.pipe(t,t.add(p(0.0,0.09,0.0)),0.032,0.032,12,brass)
+        fittings.pipe(t.add(p(0.0,0.084,-0.083)),t.add(p(0.0,0.084,0.083)),0.018,0.018,10,brass)
+    }
+    // Deep cedar sole, seams, cross battens, seats and copper fasteners.
+    for i in 0..24 {
+        let a=i.to_f32()/12.0-1.0
+        let b=(i+1).to_f32()/12.0-1.0
+        let left=chine(a,1.0,-0.214,-0.003)
+        let right=chine(b,1.0,-0.214,-0.003)
+        for j in 0..10 {
+            let z0=j.to_f32()*0.2-1.0
+            let z1=(j+1).to_f32()*0.2-1.0
+            let off=0.003
+            let tint=pine.mul(0.72+0.19*(j.to_f32()*2.1).sin()+0.056*d.r())
+            hull.quad(p(left.x,left.y,left.z*z1-off),p(right.x,right.y,right.z*z1-off),
+                      p(right.x,right.y,right.z*z0+off),p(left.x,left.y,left.z*z0+off),tint)
+        }
+        hull.quad(chine(a,1.0,-0.232,0.0),chine(b,1.0,-0.232,0.0),
+                  chine(b,-1.0,-0.232,0.0),chine(a,-1.0,-0.232,0.0),ink)
+    }
+    for i in 0..6 {
+        let x=(i.to_f32()-2.5)*0.49
+        let length=2.0*timber_edge(x,-0.184)
+        timber(mut rails,x,-0.184,0.078,0.063,1,cedar)
+        for j in 0..2 {
+            let z=(j.to_f32()-0.5)*(length-0.099)
+            fittings.pipe(p(x,-0.159,z),p(x,-0.149,z),0.012,0.012,8,brass)
+        }
+    }
+    for j in 0..2 {
+        let x=j.to_f32()*1.65-0.86
+        for i in 0..3 {
+            let at=x+(i.to_f32()-1.0)*0.108
+            let width=2.0*timber_edge(at,0.232)
+            timber(mut rails,at,0.232,0.104,0.045,1,pine.mul(1.1-0.11*i.to_f32()))
+            for k in 0..2 {
+                let z=(k.to_f32()-0.5)*(width-0.154)
+                fittings.pipe(p(at,0.249,z),p(at,0.259,z),0.009,0.009,9,zinc)
+            }
+        }
+        let sign=j.to_f32()*2.0-1.0
+        let fulcrum=chine(0.13,sign,0.387,0.0)
+        fittings.pipe(fulcrum,fulcrum.add(p(0.0,0.105,0.0)),0.026,0.010,12,brass)
+        let o=fulcrum.add(p(0.0,0.116,0.0))
+        fittings.pipe(o.sub(p(0.056,0.0,0.0)),o.add(p(0.056,0.0,0.0)),0.011,0.011,9,brass)
+        for k in 0..2 {
+            let q=o.add(p(k.to_f32()*0.112-0.056,0.0,0.0))
+            fittings.pipe(q,q.add(p(0.0,0.063,0.0)),0.012,0.010,8,brass)
+        }
+    }
+    // Oil lantern on a bracket just forward of the thwart.
+    timber(mut rails,-1.44,0.307,0.348,0.063,4,cedar)
+    let o=p(-1.44,0.342,0.0)
+    fittings.pipe(o,o.add(p(0.0,0.076,0.0)),0.128,0.098,18,brass)
+    lamp.pipe(o.add(p(0.0,0.083,0.0)),o.add(p(0.0,0.255,0.0)),0.083,0.067,18,tape)
+    fittings.pipe(o.add(p(0.0,0.254,0.0)),o.add(p(0.0,0.335,0.0)),0.12,0.043,18,ink)
+    for i in 0..6 {
+        let point=o.add(ring(TAU*i.to_f32()/6.0).mul(0.093))
+        fittings.pipe(point.add(p(0.0,0.044,0.0)),point.add(p(0.0,0.26,0.0)),0.006,0.006,6,brass)
+    }
+    let painted=s.material("Enamel",baku.pbr(1.0,1.0,1.0,0.021,0.414))?
+    put(s,"Dory.Launch",hull,painted)?
+    put(s,"Dory.Cedar",rails,s.material("Oil",baku.pbr(1.0,1.0,1.0,0.022,0.371))?)?
+    put(s,"Dory.Brass",fittings,s.material("Metals",baku.pbr(1.0,1.0,1.0,0.71,0.309))?)?
+    put(s,"Dory.Lantern",lamp,s.material("Flame",baku.pbr(1.0,0.73,0.27,0.0,0.30).emit(1.0,0.393,0.061,5.5))?)?
+    let line=Batch {}
+    rope(mut line,p(0.0,0.0,0.0),p(1.0,0.0,0.0),0.212,0.013,tape)
+    put(s,"Line.Mooring",line,painted)?
+}
+
+pub fn run(s:baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let mat=s.material("Basalt",baku.pbr(1.0,1.0,1.0,0.0,0.79))?
+    let d=Dice {state:13833}
+    mountains(s,mut d,mat)?
+    bluff(s,mut d,mat,p(-16.0,0.0,-65.0),23.5,15.6,3.8,145,"Point")?
+    bluff(s,mut d,mat,p(41.0,0.0,-80.0),27.5,12.0,3.2,105,"Pine")?
+    bluff(s,mut d,mat,p(-38.0,0.0,-32.0),25.5,12.5,5.4,132,"West")?
+    harbour(s,mat)?
+    wharf(s,mut d)?
+    if baku.arg_bool("deep",false) { launch(s,mut d)? } else { skiff(s,mut d)? }
+    let water=Batch {}
+    water.slab(p(0.0,0.0,-100.0),p(0.0,0.0,160.0),p(200.0,0.0,0.0),p(0.016,0.094,0.133))
+    let blue=s.material("Sound",baku.pbr(1.0,1.0,1.0,0.04,0.20))?
+    put(s,"Tide.Surface",water,blue)?
+}

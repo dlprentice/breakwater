@@ -167,6 +167,27 @@ pub struct Status {
     pub queued_frames: u32 = 0
 }
 
+/// One horizontal water surface for this view. Wind travels toward
+/// (cos(azimuth), 0, -sin(azimuth)). Its waves perturb light, never geometry.
+@repr(C) @derive(Copy)
+pub struct Water {
+    pub instance: u64
+    pub level: f32 = 0.0
+    pub slope: f32 = 0.044
+    pub azimuth: f32 = 0.64
+    pub speed: f32 = 1.0
+    pub body: V3 = V3 { x:0.012, y:0.084, z:0.105 }
+    pub foam: f32 = 0.0
+}
+
+/// One vertex of a strictly convex dry area. The current draw uses world X and Z.
+/// Corners in each group must be contiguous. Omit collinear and repeated closing points.
+@repr(C) @derive(Copy)
+pub struct WaterCorner {
+    pub point: V3
+    pub group: u32 = 0
+}
+
 pub extern service Device {
     fn abi() -> u32 = "bw_abi";
     fn message(mut out: [u8]) -> u64 = "bw_message";
@@ -181,6 +202,9 @@ pub extern service Device {
     fn lights(device: u64, lamps: [Lamp]) -> i32 = "bw_lights";
     fn status(device: u64, mut status: Status) -> i32 = "bw_status";
     fn draw(device: u64, camera: View, items: [Instance]) -> i32 = "bw_draw";
+    fn draw_water(device: u64, camera: View, items: [Instance], water: Water) -> i32 = "bw_draw_water";
+    fn draw_water_masked(device: u64, camera: View, items: [Instance], water: Water,
+                         dry: [WaterCorner]) -> i32 = "bw_draw_water_masked";
     fn capture(device: u64, path: [u8]) -> i32 = "bw_capture";
     fn pick(device: u64, x: u32, y: u32, mut hit: Hit) -> i32 = "bw_pick";
     fn poll(device: u64, mut state: Input) -> i32 = "bw_poll";
